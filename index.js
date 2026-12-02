@@ -3,7 +3,7 @@
    弹窗内检查是否最新、显示更新内容、可选更新。不会自动检测。 */
 (function() {
     "use strict";
-    var LOCAL_VERSION = "1.4.8";
+    var LOCAL_VERSION = "1.4.9";
     var EXT_NAME = "/nai-preset-switcher"; // 扩展文件夹名，服务端会补全为 third-party/<name>
     var PANEL_ID = "nai-lib-panel-v2";
     var BAR_ID = "nai-update-bar";
@@ -444,7 +444,7 @@
 
     function _getNaiSettings() {
         try {
-            var ctx = window.parent && window.parent.SillyTavern && window.parent.SillyTavern.getContext && window.parent.SillyTavern.getContext();
+            var ctx = F();
             if (ctx) {
                 var ext = ctx.extensionSettings || (window.parent && window.parent.extension_settings);
                 if (ext) {
@@ -458,12 +458,7 @@
         return null;
     }
 
-    function _saveNaiSettings() {
-        try {
-            var ctx = window.parent && window.parent.SillyTavern && window.parent.SillyTavern.getContext && window.parent.SillyTavern.getContext();
-            if (ctx && ctx.saveSettingsDebounced) ctx.saveSettingsDebounced();
-        } catch (e) {}
-    }
+    function _saveNaiSettings() { X() }
 
     function nlShowImagePreview(e, t) {
         if (!e) return;
@@ -837,10 +832,6 @@
         } catch (_) {}
     }
 
-    function nlHoldViewportAfterPrompt(e) {
-        e > 0 && (nlViewportHoldHeight = e, nlViewportHoldUntil = Date.now() + 700, nlSyncViewportVars(), setTimeout(nlSyncViewportVars, 720))
-    }
-
     function nlReleaseViewportAfterPrompt(e) {
         nlViewportHoldHeight = nlViewportHoldUntil = 0;
         try {
@@ -988,12 +979,21 @@
             passive: !1
         }), window.addEventListener("touchmove", l, {
             passive: !1
-        }), window.addEventListener("touchend", c)
+        }), window.addEventListener("touchend", c);
+        e._nlDragCleanup = function() {
+            window.removeEventListener("mousemove", l);
+            window.removeEventListener("mouseup", c);
+            window.removeEventListener("touchmove", l);
+            window.removeEventListener("touchend", c);
+        };
     }
 
     async function nlRefreshFloatingBall() {
         var e = s.getElementById("nl-floating-ball-v2");
-        if (!nlGetFloatingEnabled()) return void(e && e.remove());
+        if (!nlGetFloatingEnabled()) {
+            if (e) { e._nlDragCleanup && e._nlDragCleanup(); e.remove(); }
+            return;
+        }
         if (!e) {
             e = s.createElement("div"), e.id = "nl-floating-ball-v2", e.setAttribute("style", "position:fixed;width:46px;height:46px;border-radius:50%;z-index:99999;overflow:hidden;display:flex;align-items:center;justify-content:center;background:rgba(255,255,255,.92);border:1px solid rgba(124,108,255,.55);box-shadow:0 8px 22px rgba(40,55,70,.26);cursor:pointer;touch-action:none;user-select:none;-webkit-user-select:none;backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);"), s.body.appendChild(e);
             var t = _getNaiSettings(), n = t && t.floatingBallPos;
@@ -1103,10 +1103,11 @@
                 if ("text" === n.type) {
                     var a = await r.text();
                     try { a.indexOf("data:") === 0 && (a = decodeURIComponent(escape(atob(a.split(",").pop())))) } catch (e) {}
-                    await A(e, a, !0)
+                    await A(e, a, !0);
+                    return Object.assign({}, n, { id: e, data: a, type: "text" })
                 } else {
                     var i = await r.blob(), o = await new Promise(function(e) { var t = new FileReader; t.onloadend = function() { e(t.result) }, t.onerror = function() { e("") }, t.readAsDataURL(i) });
-                    o && await A(e, o, !0)
+                    if (o) { await A(e, o, !0); return Object.assign({}, n, { id: e, data: o }) }
                 }
             }
             return n
@@ -1292,15 +1293,6 @@
                 bubbles: !0
             })))
         } catch (e) {}
-    }
-
-    function getCurrentVibeBinding() {
-        var e = "function" == typeof oeGetActiveGroup ? oeGetActiveGroup() : "";
-        return {
-            vibeEnabled: !!e,
-            vibeGroup: e || "默认组",
-            vibeStrengths: e ? oeCollectGroupStrengths(e) : {}
-        }
     }
 
     function nlNormalizePresetContent(e) {
@@ -2052,7 +2044,7 @@
     }
 
     async function nlImportGalleryPackage(file) {
-        var pkg = await nlReadGalleryImportFile(file), oldEntries = await I.all(), byName = {}, byId = {};
+        var pkg = await nlReadGalleryImportFile(file), oldEntries = await I.all(), byName = Object.create(null), byId = Object.create(null);
         oldEntries.forEach(function(ent) { byName[(ent.name || "").trim()] = ent; byId[ent.id] = ent });
         var sourceEntries = Array.isArray(pkg.switcher_entries) && pkg.switcher_entries.length ? pkg.switcher_entries : (pkg.gallery || []).map(function(item) {
             return {
@@ -2093,6 +2085,8 @@
             restored.source = restored.source || "迁移导入";
             restored.createdAt = restored.createdAt || Date.now();
             await I.put(restored);
+            byName[restored.name.trim()] = restored;
+            byId[restored.id] = restored;
             st && Y(restored.name, restored.positive || "", restored.negative || "")
         }
         var settings = pkg.switcher_settings || {}, ns = _getNaiSettings();
@@ -2246,11 +2240,12 @@
                 if (n[e] !== r[e]) return null;
             let a = 8;
             const i = [];
-            for (; a + 8 <= n.length;) {
+            for (; a + 12 <= n.length;) {
                 const e = t.getUint32(a),
                     r = P(n.subarray(a + 4, a + 8)),
                     o = a + 8,
                     l = n.subarray(o, o + e);
+                if (e > n.length - o - 4) throw new Error("PNG 数据不完整");
                 if (i.push({
                         type: r,
                         data: l
@@ -2332,7 +2327,7 @@
                     if (f === v ? (x = !0, m = !1) : f === b && (x = !0, m = !0), !x) return null;
                     let h = 0;
                     for (let E = 0; E < 32; E++) h = h << 1 | n();
-                    if (h <= 0 || h > p) return null;
+                    if (h <= 0 || h > p - u) return null;
                     const y = Math.ceil(h / 8),
                         w = new Uint8Array(y);
                     let $, k = 0;
@@ -2537,6 +2532,7 @@
     function nlPickDifferent(pool, lastValue, valueOf) {
         if (!pool.length) return null;
         var choices = pool.length > 1 ? pool.filter(function(item){ return valueOf(item) !== lastValue }) : pool;
+        if (!choices.length) choices = pool;
         return choices[Math.floor(Math.random() * choices.length)]
     }
 
@@ -2650,6 +2646,37 @@
             t && H(t)
         });
         const l = e.querySelector("#nl-directimport");
+        if (!t && l) {
+            l.insertAdjacentHTML("afterend", '<div class="nl-drop" id="nl-image-url" style="margin-top:10px;">URL 导入（图片链接）</div>');
+            var imageUrlButton = e.querySelector("#nl-image-url");
+            imageUrlButton.addEventListener("click", async function() {
+                if (imageUrlButton.dataset.loading === "1") return;
+                var input = prompt("输入 NovelAI / SD 原图直链（图片需保留提示词元数据）");
+                if (!(input = (input || "").trim())) return;
+                var controller = new AbortController(), timer;
+                try {
+                    var url = new URL(input);
+                    if (!/^https?:$/.test(url.protocol)) throw new Error("仅支持 HTTP 或 HTTPS 图片链接");
+                    if (url.username || url.password) throw new Error("链接不能包含账号密码");
+                    imageUrlButton.dataset.loading = "1";
+                    imageUrlButton.textContent = "正在下载图片...";
+                    timer = setTimeout(function(){ controller.abort() }, 30000);
+                    var response = await fetch(url.href, { signal: controller.signal, credentials: "omit", referrerPolicy: "no-referrer" });
+                    if (!response.ok) throw new Error("下载失败（HTTP " + response.status + "）");
+                    var blob = await response.blob();
+                    if (/text\/html|application\/json/i.test(blob.type)) throw new Error("链接返回的不是图片，请使用原图直链");
+                    clearTimeout(timer);
+                    await H(blob);
+                } catch (err) {
+                    E("URL 导入失败：" + (err.name === "AbortError" ? "下载超时" : err instanceof TypeError ? "链接无效或下载失败，请检查原图直链和跨域权限" : err.message || err), "error", 6000);
+                } finally {
+                    clearTimeout(timer);
+                    imageUrlButton.dataset.loading = "";
+                    imageUrlButton.textContent = "URL 导入（图片链接）";
+                }
+            });
+        }
+
         l && l.addEventListener("click", () => {
             c = {
                 source: "手动导入",
@@ -2892,7 +2919,7 @@
                     } catch (e) {
                         n = []
                     }
-                    for (var r = {}, a = 0; a < n.length; a++) {
+                    for (var r = Object.create(null), a = 0; a < n.length; a++) {
                         var i = n[a],
                             o = (i.name || "").trim();
                         if (r[o]) try {
@@ -4324,21 +4351,6 @@ function bindFields(){
                 e && (e.preventDefault(), e.stopPropagation()); var panel = N(); nlBindViewportSync(); panel.style.display = "flex"; var active = panel.querySelector(".nl-tab.active"); active && active.getAttribute("data-tab") === "lib" ? R() : M("lib")
             };
             r.addEventListener("click", a), r.addEventListener("touchend", a);
-            var i = function() {
-                try {
-                    if (window.parent && (window.parent.jQuery || window.parent.$)) return window.parent.jQuery || window.parent.$
-                } catch (e) {}
-                try {
-                    if (void 0 !== window.jQuery) return window.jQuery
-                } catch (e) {}
-                try {
-                    if ("undefined" != typeof $) return $
-                } catch (e) {}
-                return null
-            }();
-            if (i) try {
-                i(r).on("click touchend", a)
-            } catch (e) {}
             t.appendChild(r)
         } catch (e) {}
     }
