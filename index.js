@@ -3,7 +3,7 @@
    弹窗内检查是否最新、显示更新内容、可选更新。不会自动检测。 */
 (function() {
     "use strict";
-    var LOCAL_VERSION = "1.4.9";
+    var LOCAL_VERSION = "1.5.0";
     var EXT_NAME = "/nai-preset-switcher"; // 扩展文件夹名，服务端会补全为 third-party/<name>
     var PANEL_ID = "nai-lib-panel-v2";
     var BAR_ID = "nai-update-bar";
@@ -346,7 +346,7 @@
     function ensureBar() {
         var doc = D();
         var panel = doc.getElementById(PANEL_ID);
-        if (!panel) return;
+        if (!panel || doc.getElementById(BAR_ID)) return;
 
         // 把面板标题改成"NAI切换助手"
         var nlTitle = panel.querySelector(".nl-title");
@@ -354,8 +354,7 @@
             nlTitle.textContent = "NAI切换助手";
         }
 
-        // 已插入过则跳过
-        if (doc.getElementById(BAR_ID)) return;
+
 
         var nlHead = panel.querySelector(".nl-head");
         if (!nlHead || !nlTitle) return;
@@ -768,7 +767,7 @@
         if (!panel) return;
         var groups = nlGetParamGroups(), params = groupName && groups[groupName] && groups[groupName].params || nlReadAllNaiParams(), setFields = panel.querySelector("#nl-set-param-fields"), setSel = panel.querySelector("#nl-set-param-group"), detailFields = panel.querySelector("#nl-dparam-fields"), detailSel = panel.querySelector("#nl-dparam-group");
         setFields && setSel && (!groupName || setSel.value === groupName) && nlFillParamFieldInputs(setFields, "nl-set-pf-", params);
-        detailFields && detailSel && (!groupName || detailSel.value === groupName) && nlFillParamFieldInputs(detailFields, "nl-dparam-pf-", params)
+        detailFields && detailSel && detailSel.value !== "__preset__" && (!groupName || detailSel.value === groupName) && nlFillParamFieldInputs(detailFields, "nl-dparam-pf-", params)
     }
 
     function nlBindChatuNaiParamReverseSync() {
@@ -964,7 +963,8 @@
             (Math.abs(c) > 4 || Math.abs(d) > 4) && (i = !0, e._nlMoved = !0), i && (nlPositionFloatingBall(e, r + c, a + d), o.cancelable && o.preventDefault())
         }
         function c() {
-            if (t || n) {
+            if (!t && !n) return;
+            if (i) {
                 var r = _getNaiSettings();
                 r && (r.floatingBallPos = {
                     left: e.offsetLeft || 0,
@@ -1004,10 +1004,7 @@
         }
         var settings = _getNaiSettings() || {}, customImage = settings.floatingBallImage || "", r = nlCurrentPresetName(), a = null;
         try {
-            var i = await I.all();
-            a = i.filter(function(e) {
-                return (e.name || "").trim() === (r || "").trim()
-            })[0] || null
+            if (!customImage) a = (await I.all()).find(item => (item.name || "").trim() === (r || "").trim()) || null
         } catch (e) {}
         e.title = r ? "打开 NAI切换助手：" + r : "打开 NAI切换助手";
         var ballImage = customImage || a && a.thumb || "";
@@ -2541,14 +2538,16 @@
         if (!st) return;
         st.randomYushe = "false", st.randomVibeGroup = "false";
         if (ns.randomArtistEnabled) {
-            var entries = ns.entries && "object" == typeof ns.entries ? Object.values(ns.entries) : [], artistGroup = nlRandomPools("artist").filter(function(pool){ return pool.id === ns.randomArtistPoolId })[0], artistPool = artistGroup ? entries.filter(function(ent){ return artistGroup.items.indexOf(ent.id) >= 0 }) : entries;
+            var entries = ns.entries && "object" == typeof ns.entries ? Object.values(ns.entries) : [], artistGroup = nlRandomPools("artist").find(pool => pool.id === ns.randomArtistPoolId);
+            const allowed = artistGroup && new Set(artistGroup.items);
+            const artistPool = allowed ? entries.filter(ent => allowed.has(ent.id)) : entries;
             pickedArtist = nlPickDifferent(artistPool, ns.randomArtistLastId || "", function(ent){ return ent.id });
             if (pickedArtist) { ns.randomArtistLastId = pickedArtist.id; applyPresetEntry(pickedArtist, { silent: !0 }) }
         }
         if (ns.randomVibeEnabled) {
             var groups = re() || {}, names = Object.keys(groups).filter(function(name){ return groups[name] && Array.isArray(groups[name].vibes) && groups[name].vibes.length > 0 });
-            var vibeGroup = nlRandomPools("vibe").filter(function(pool){ return pool.id === ns.randomVibePoolId })[0];
-            vibeGroup && (names = names.filter(function(name){ return vibeGroup.items.indexOf(name) >= 0 }));
+            var vibeGroup = nlRandomPools("vibe").find(pool => pool.id === ns.randomVibePoolId);
+            if (vibeGroup) { const allowed = new Set(vibeGroup.items); names = names.filter(name => allowed.has(name)); }
             pickedVibe = nlPickDifferent(names, ns.randomVibeLastGroup || "", function(name){ return name }) || "";
             if (pickedVibe) { ns.randomVibeLastGroup = pickedVibe; oeSyncEnabled(!0); oeSetCurrentGroup(pickedVibe, !0) }
         }
@@ -2900,6 +2899,32 @@
             E("复制失败", "error")
         }
     }
+    function nlSearchEntries(entries, query) {
+        if (!query) return entries;
+        const names = [], prompts = [];
+        for (const item of entries) {
+            if ((item.name || "").toLowerCase().includes(query)) names.push(item);
+            else if ((item.positive || "").toLowerCase().includes(query) ||
+                     (item.negative || "").toLowerCase().includes(query)) prompts.push(item);
+        }
+        return names.concat(prompts);
+    }
+
+    async function nlSaveOrder(ids) {
+        const ns = _getNaiSettings();
+        const entries = ns && ns.entries;
+        const records = entries || Object.fromEntries((await I.all()).map(item => [item.id, item]));
+        let changed = false;
+        for (const [index,id] of ids.entries()) {
+            const item = records[id];
+            if (!item || item.sortOrder === index) continue;
+            item.sortOrder = index;
+            changed = true;
+            if (!entries) await I.put(item);
+        }
+        if (entries && changed) _saveNaiSettings();
+    }
+
     var J = !1;
     async function R(nlSync) {
         const e = s.getElementById(r),
@@ -2926,10 +2951,10 @@
                             await I.del(i.id)
                         } catch (e) {} else r[o] = i
                     }
-                    for (var l = f(), s = "智绘姬预设", c = y(), d = !1, p = 0; p < t.length; p++) {
+                    for (var l = f(), s = "智绘姬预设", c = new Set(y()), d = !1, p = 0; p < t.length; p++) {
                         var u = t[p],
                             v = (u || "").trim();
-                        if (!(c.indexOf(v) >= 0)) {
+                        if (!c.has(v)) {
                             var b = e.yushe[u] || {},
                                 g = b.fixedPrompt || "";
                             b.fixedPrompt_end && (g = g ? g + ", " + b.fixedPrompt_end : b.fixedPrompt_end);
@@ -3000,15 +3025,6 @@
         });
         const d = "__all__" === p ? n : n.filter(e => h(e).includes(p)),
             $ = u.trim().toLowerCase(),
-            L = $ ? d.map((e, t) => {
-                var n = (e.name || "").toLowerCase().includes($),
-                    r = !n && ((e.positive || "").toLowerCase().includes($) || (e.negative || "").toLowerCase().includes($));
-                return n || r ? {
-                    item: e,
-                    rank: n ? 0 : 1,
-                    index: t
-                } : null
-            }).filter(Boolean).sort((e, t) => e.rank - t.rank || e.index - t.index).map(e => e.item) : d,
             j = c.map(e => {
                 const t = "__all__" === e ? "全部" : e;
                 return `<span class="nl-chip${e===p?" active":""}" data-fcat="${k(e)}">${k(t)}</span>`
@@ -3024,8 +3040,7 @@
 </div>
 ${b?'<div class="nl-multibar" id="nl-multibar"><span style="font-size:13px;color:#566472;" id="nl-selcount">已选 0 项</span><button class="nl-btn ghost" id="nl-sel-all" style="font-size:12px!important;padding:6px 7px!important;min-height:30px!important;line-height:1.1!important;box-sizing:border-box!important;">全选</button><button class="nl-btn ghost" id="nl-sel-tag" style="font-size:12px!important;padding:6px 7px!important;min-height:30px!important;line-height:1.1!important;box-sizing:border-box!important;">改标签</button><button class="nl-btn ghost" id="nl-sel-auto" style="font-size:12px!important;padding:6px 7px!important;min-height:30px!important;line-height:1.1!important;box-sizing:border-box!important;">自动分类</button><button class="nl-btn danger" id="nl-sel-del" style="font-size:12px!important;padding:6px 7px!important;min-height:30px!important;line-height:1.1!important;box-sizing:border-box!important;">删除</button></div>':""}
 ${q}`;
-        t._nlAllResults = d;
-        t._nlCurrentResults = L;
+        t._nlCurrentResults = d;
         t.querySelectorAll(".nl-chip[data-fcat]").forEach(e => {
             e.addEventListener("click", () => {
                 const t = e.getAttribute("data-fcat");
@@ -3157,30 +3172,27 @@ ${q}`;
             render();
         });
         const A = t.querySelector("#nl-search-input");
+        const grid = t.querySelector("#nl-results"), empty = t.querySelector("#nl-search-empty");
+        const cards = new Map();
+        if (grid) for (const card of grid.children) cards.set(card.dataset.id, card);
         A && A.addEventListener("input", e => {
             u = e.target.value;
-            var n = u.trim().toLowerCase(),
-                r = t.querySelector("#nl-results"),
-                a = t.querySelector("#nl-search-empty"),
-                i = new Map;
-            t.querySelectorAll(".nl-card").forEach(e => i.set(e.getAttribute("data-id"), e));
-            var o = n ? d.map((e, t) => {
-                var r = (e.name || "").toLowerCase().includes(n),
-                    a = !r && ((e.positive || "").toLowerCase().includes(n) || (e.negative || "").toLowerCase().includes(n));
-                return r || a ? {
-                    item: e,
-                    rank: r ? 0 : 1,
-                    index: t
-                } : null
-            }).filter(Boolean).sort((e, t) => e.rank - t.rank || e.index - t.index).map(e => e.item) : d;
-            t._nlCurrentResults = o;
-            r && (o.forEach(e => {
-                var t = i.get(e.id);
-                t && (t.style.display = "", r.appendChild(t))
-            }), i.forEach((e, t) => {
-                o.some(e => e.id === t) || (e.style.display = "none")
-            }));
-            a && (a.style.display = d.length && !o.length ? "" : "none")
+            const results = nlSearchEntries(d, u.trim().toLowerCase());
+            t._nlCurrentResults = results;
+            if (!grid) return;
+            const visible = new Set(results.map(item => String(item.id)));
+            for (const [id, card] of cards) {
+                const display = visible.has(id) ? "" : "none";
+                if (card.style.display !== display) card.style.display = display;
+            }
+            let next = grid.firstElementChild;
+            for (const item of results) {
+                while (next && next.style.display === "none") next = next.nextElementSibling;
+                const card = cards.get(String(item.id));
+                if (card === next) next = next.nextElementSibling;
+                else if (card) grid.insertBefore(card, next);
+            }
+            if (empty) empty.style.display = results.length ? "none" : "";
         }), $ && A && A.dispatchEvent(new Event("input")), t.querySelectorAll(".nl-card").forEach(e => {
             e.addEventListener("click", () => {
                 const n = e.getAttribute("data-id");
@@ -3296,21 +3308,8 @@ ${q}`;
                 });
                 (async function() {
                     try {
-                        var all = await I.all(),
-                            mp = {};
-                        all.forEach(function(x) {
-                            mp[x.id] = x;
-                        });
-                        for (var i = 0; i < ids.length; i++) {
-                            var it = mp[ids[i]];
-                            if (it) {
-                                it.sortOrder = i;
-                                try {
-                                    await I.put(it);
-                                } catch (e) {}
-                            }
-                        }
-                    } catch (e) {}
+                        await nlSaveOrder(ids);
+                    } catch (err) { E("排序保存失败，请重试", "error"); }
                     R(!1);
                 })();
             }
@@ -3400,7 +3399,7 @@ EX && EX.remove();
             }), b) {
             var z = t.querySelector("#nl-sel-all");
             z && z.addEventListener("click", () => {
-                var e = t._nlCurrentResults || L,
+                var e = t._nlCurrentResults || d,
                     n = new Set(e.map(e => e.id));
                 e.forEach(e => g.add(e.id));
                 t.querySelectorAll(".nl-card").forEach(e => n.has(e.getAttribute("data-id")) && e.classList.add("selected"));
@@ -3615,7 +3614,6 @@ EX && EX.remove();
                         st.yushe[nm].fixedPrompt = n.positive || "", st.yushe[nm].negativePrompt = n.negative || "";
                         X();
                         if (st.yusheid_novelai === nm) {
-                            nlApplyPresetParams(n);
                             var pd = window.parent && window.parent.document || document,
                                 jq = window.parent && (window.parent.jQuery || window.parent.$);
                             [{
@@ -3742,55 +3740,71 @@ EX && EX.remove();
             var pg = i.querySelector("#nl-dparam-group"),
                 pf = i.querySelector("#nl-dparam-fields");
             if (!pg || !pf) return;
-            function curGroup(){ return n.naiParamsSelected ? "__preset__" : n.naiParamGroup || NL_DEFAULT_PARAM_GROUP; }
-            function sortedKeys(groups){ return Object.keys(groups).sort(function(a,b){ return a===NL_DEFAULT_PARAM_GROUP?-1:b===NL_DEFAULT_PARAM_GROUP?1:a.localeCompare(b,"zh-CN"); }); }
-            function fillGroupSel(){
-                nlEnsureDefaultParamGroup();
-                nlBindChatuNaiParamReverseSync();
-                var groups = nlGetParamGroups(), keys = sortedKeys(groups), cg = curGroup(), ownOption = n.naiParamsSelected ? '<option value="__preset__">图片解析参数</option>' : '';
-                if ("__preset__" !== cg && cg && !groups[cg]) cg = "";
-                if (!cg) cg = groups[NL_DEFAULT_PARAM_GROUP] ? NL_DEFAULT_PARAM_GROUP : keys[0];
-                "__preset__" !== cg && (n.naiParamGroup = cg || "");
-                pg.innerHTML = ownOption + (keys.length ? keys.map(function(e){ return '<option value="'+k(e)+'"'+(e===cg?' selected':'')+'>'+k(e)+'</option>'; }).join("") : ownOption ? '' : '<option value="">（暂无参数组）</option>');
-                pg.value = cg || "";
+            const own = "__preset__", prefix = "nl-dparam-pf-";
+            nlEnsureDefaultParamGroup();
+            nlBindChatuNaiParamReverseSync();
+            const groups = nlGetParamGroups();
+            pg.innerHTML = '<option value="__preset__">本串独立参数</option>' +
+                Object.keys(groups).sort((a,b) => a.localeCompare(b, "zh-CN"))
+                    .map(name => '<option value="' + k(name) + '">共享组 · ' + k(name) + '</option>').join("");
+            pg.value = n.naiParamsSelected ? own : groups[n.naiParamGroup] ? n.naiParamGroup : groups[NL_DEFAULT_PARAM_GROUP] ? NL_DEFAULT_PARAM_GROUP : nlGetActiveParamGroup() || own;
+            const hint = pf.ownerDocument.createElement("div");
+            hint.style.cssText = "font-size:12px;opacity:.8;margin-bottom:8px";
+            pf.before(hint);
+            function currentParams() {
+                return pg.value === own ? n.naiParams || {} : groups[pg.value]?.params || {};
             }
-            function fillFields(){
-                var groups = nlGetParamGroups(), cg = curGroup(), g = groups[cg], params = "__preset__" === cg ? n.naiParams || {} : g && g.params || {};
-                pf.innerHTML = nlRenderParamFieldInputs("nl-dparam-pf-", params);
-                bindFields();
-                nlSyncExportButtonSize(pf, "nl-dparam-pf-");
+            function render() {
+                pf.innerHTML = nlRenderParamFieldInputs(prefix, currentParams());
+                hint.textContent = "修改后自动保存为本串独立参数，切换到此串时生效。";
             }
-            async function saveAndApply(ev){
-                var sg = curGroup();
-                if (!sg) return;
-                ev && ev.target && ev.target.getAttribute("data-pf") === "novelai_size" && nlSyncParamSizeInputs(pf, "nl-dparam-pf-");
-                var params = nlReadParamFieldInputs(pf, "nl-dparam-pf-");
-                if ("__preset__" === sg) n.naiParamsSelected = !0, n.naiParamGroup = "", n.naiParams = params, await I.put(n), nlWriteAllNaiParams(params);
-                else nlSaveParamGroup(sg, params), n.naiParamsSelected = !1, n.naiParamGroup = sg, n.naiParams = params, await I.put(n), nlApplyParamGroup(sg);
-            }
-function bindFields(){
-                    pf.querySelectorAll("[data-pf]").forEach(function(el){
-                        ["input", "change"].forEach(function(ev){
-                            el.addEventListener(ev, saveAndApply)
-                        })
-                    });
-                    pf.querySelectorAll("[data-nl-export]").forEach(function(btn){
-                        btn.addEventListener("click", async function(ev){
-                            ev.preventDefault();
-                            ev.stopPropagation();
-                            try { await nlRunGalleryExport(btn) } catch (err) {}
-                        })
-                    })
-                }
-            fillGroupSel(); fillFields();
-            pg.addEventListener("change", async function(){
-                n.naiParamsSelected = "__preset__" === pg.value;
+            async function save() {
+                n.naiParamsSelected = pg.value === own;
                 n.naiParamGroup = n.naiParamsSelected ? "" : pg.value;
-                n.naiParamsSelected || (n.naiParams = (nlGetParamGroups()[pg.value] || {}).params || {});
-                await I.put(n);
-                fillFields();
-                n.naiParamsSelected ? nlWriteAllNaiParams(n.naiParams || {}) : nlApplyParamGroup(pg.value);
+                try {
+                    await I.put(n);
+                    hint.textContent = "已保存，切换到此串时生效。";
+                } catch (err) {
+                    hint.textContent = "参数保存失败，请重试。";
+                    E(hint.textContent, "error");
+                }
+            }
+            pg.addEventListener("change", () => {
+                if (pg.value === own) {
+                    n.naiParams = { ...(n.independentParams || groups[n.naiParamGroup || NL_DEFAULT_PARAM_GROUP]?.params || n.naiParams || {}) };
+                    delete n.independentParams;
+                } else {
+                    if (n.naiParamsSelected) n.independentParams = { ...n.naiParams };
+                    n.naiParams = { ...currentParams() };
+                }
+                render();
+                return save();
             });
+            function edit(ev) {
+                const field = ev.target, key = field.dataset.pf;
+                if (!key) return;
+                const params = { ...currentParams() };
+                params[key] = field.type === "checkbox" ? field.checked : field.value;
+                if (key === "novelai_size") {
+                    nlSyncParamSizeInputs(pf, prefix);
+                    nlNormalizeNaiSizeParams(params);
+                } else if (key === "novelai_width" || key === "novelai_height") {
+                    const size = pf.querySelector("#" + prefix + "novelai_size");
+                    if (size && /^\d+x\d+$/.test(size.value)) {
+                        size.selectedIndex = -1;
+                        delete params.novelai_size;
+                    }
+                }
+                n.naiParams = params;
+                delete n.independentParams;
+                pg.value = own;
+                return save();
+            }
+            pf.addEventListener("input", ev => ev.target.tagName !== "SELECT" && edit(ev));
+            pf.addEventListener("change", ev => {
+                if (ev.target.tagName === "SELECT") edit(ev);
+            });
+            render();
         })();
         const $ = i.querySelector("#nl-dthumbimg"),
             S = i.querySelector("#nl-dthumbfile");
