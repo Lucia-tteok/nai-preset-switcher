@@ -4756,7 +4756,7 @@ const nlScenes=(() => {
     const details=make('details',''),title=make('summary','段落配图');
     title.style.cssText='cursor:pointer;font-weight:600;line-height:34px;margin-right:76px';
     details.append(title);
-    for(const [key,text] of [['enabled','启用'],['hold','长按悬浮球选段 · 0.4 秒'],['roles','按正文自动勾选角色'],['exit','提交生图后退出选段'],['continuity','按上下文延续穿搭与配饰']]){
+    for(const [key,text] of [['enabled','启用'],['hold','长按悬浮球选段 · 0.4 秒'],['roles','按正文自动勾选角色'],['exit','提交生图后退出选段'],['preserve','保留同楼已有配图'],['continuity','按上下文延续穿搭与配饰']]){
       const label=make('label',text),input=make('input','');input.type='checkbox';input.checked=opts()[key]!==false;
       input.onchange=()=>{saveOption(key,input.checked);if(!enabled()&&active)cancel();mount()};
       if(key==='enabled'){
@@ -4922,6 +4922,86 @@ const nlScenes=(() => {
     return found?{node:first,last,anchor:node?.nodeName==='BR'&&node.parentElement===block?node:block,text:line.trim()}:null;
   }
   const menu=()=>doc.querySelector('.st-chatu8-click-trigger-bubble');
+  // Scope the protection to this LLM job, floor and swipe. Never lock during the API wait.
+  function protectExisting(root,demand){
+    const ctx=context(),events=ctx?.eventSource,chatId=ctx?.chatId;
+    const floor=Number(root.closest('.mes[mesid]')?.getAttribute('mesid'));
+    const msg=ctx?.chat?.[floor],swipe=msg?.swipe_id??0;
+    if(opts().preserve===false||!msg||!events?.on||!chatId)return ()=>{};
+    if(!msg.mes?.includes('<image>')&&!msg.extra?.images?.[swipe]?.length)return ()=>{};
+    const req='ch-llm-image-gen-request',res='ch-llm-image-gen-response';
+    const ids=new Set(),render=ctx.eventTypes?.[msg.is_user?'USER_MESSAGE_RENDERED':'CHARACTER_MESSAGE_RENDERED'];
+    const same=()=>context()?.chatId===chatId&&context()?.chat?.[floor]===msg&&(msg.swipe_id??0)===swipe;
+    const remove=(name,fn)=>{if(name)(events.removeListener||events.off)?.call(events,name,fn)};
+    let expire,releaseTimer,undo,original,oldList;
+    function release(){
+      w.clearTimeout(releaseTimer);
+      if(!undo)return;
+      const changed=msg.mes!==original||msg.extra?.images?.[swipe]!==oldList;
+      undo();undo=null;
+      if(changed&&same())Promise.resolve(ctx.saveChat?.()).catch(()=>notify('请检查聊天是否保存成功'));
+      if(changed)dispose();
+    }
+    function dispose(){
+      w.clearTimeout(expire);
+      remove(req,request);remove(res,response);remove(render,rendered);remove(chatEvent,dispose);
+      controller.signal.removeEventListener('abort',dispose);
+      release();
+    }
+    function rendered(id){if(Number(id)===floor)release()}
+    function request(data){
+      if(!same())return dispose();
+      if(!data?.id||!Array.isArray(data.prompt))return;
+      const text=data.prompt.flatMap(m=>Array.isArray(m.content)?m.content.map(part=>part.text||''):[m.content]).join('\n');
+      if(text.includes('本次按下列')&&text.includes(demand.slice(-Math.min(80,demand.length))))ids.add(data.id);
+    }
+    function response(data){
+      if(!ids.delete(data?.id))return;
+      if(!same()||!data.success||data.testMode)return dispose();
+      if(undo)return;
+      original=msg.mes||'';
+      oldList=msg.extra?.images?.[swipe];
+      const st=config();
+      if(String(st.insertOriginalText)==='true'&&original.length>=100){
+        const begin=st.startTag||'image###',end=st.endTag||'###';
+        const existing=msg.extra?.lockedTags||[],added=new Set();
+        for(const [,body] of original.matchAll(/<image>([\s\S]*?)<\/image>/g)){
+          const start=body.indexOf(begin);
+          if(start<0)continue;
+          const stop=body.indexOf(end,start+begin.length);
+          if(stop<0)continue;
+          const tag=body.slice(start+begin.length,stop).trim();
+          if(tag&&!existing.includes(tag))added.add(tag);
+        }
+        if(!added.size)return dispose();
+        const extra=msg.extra??={},previous=extra.lockedTags;
+        const locks=extra.lockedTags=[...existing,...added];
+        undo=()=>{
+          if(extra.lockedTags!==locks)return;
+          const kept=locks.filter(t=>!added.has(t));
+          if(kept.length||previous)extra.lockedTags=kept;
+          else delete extra.lockedTags;
+        };
+      }else{
+        if(!Array.isArray(oldList))return dispose();
+        const changes=oldList.filter(img=>img?.tag&&!img.locked).map(img=>[img,img.locked]);
+        if(!changes.length)return dispose();
+        for(const [img] of changes)img.locked=true;
+        undo=()=>{for(const [img,old] of changes)if(img.locked===true){
+          if(old===undefined)delete img.locked;else img.locked=old;
+        }};
+      }
+      releaseTimer=w.setTimeout(release,5000);
+    }
+    (events.makeFirst||events.on).call(events,req,request);
+    (events.makeFirst||events.on).call(events,res,response);
+    if(render)events.on(render,rendered);
+    if(chatEvent)events.on(chatEvent,dispose);
+    controller.signal.addEventListener('abort',dispose,{once:true});
+    expire=w.setTimeout(dispose,660000);
+    return dispose;
+  }
+
   async function send(root,text,x,y){
     const st=w.SillyTavern?.getContext()?.extensionSettings?.['st-chatu8'];
     if(!st)return notify('请先启用智绘姬');
@@ -4951,7 +5031,9 @@ const nlScenes=(() => {
     const button=Array.from(menu()?.querySelectorAll('button')||[]).find(b=>b.textContent.trim()==='图片生成');
     if(!button)return notify('请开启智绘姬的点击触发，等待 3 秒再选段');
     // 智绘姬 3.2.6 在首次 await 之前读取本次需求。
-    temp('defaultImageDemand',()=>temp('imageGenDemandEnabled',()=>button.click(),false),text);
+    const discard=protectExisting(root,text);
+    try{temp('defaultImageDemand',()=>temp('imageGenDemandEnabled',()=>button.click(),false),text)}
+    catch(error){discard();throw error}
     return true;
     }finally{
       const closing=menu()?.closest('.st-chatu8-click-trigger-overlay.closing');
