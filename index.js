@@ -3,7 +3,7 @@
    弹窗内检查是否最新、显示更新内容、可选更新。不会自动检测。 */
 (function() {
     "use strict";
-    var LOCAL_VERSION = "1.6.0";
+    var LOCAL_VERSION = "1.6.1";
     var EXT_NAME = "/nai-preset-switcher"; // 扩展文件夹名，服务端会补全为 third-party/<name>
     var PANEL_ID = "nai-lib-panel-v2";
     var BAR_ID = "nai-update-bar";
@@ -4748,7 +4748,7 @@ const nlScenes=(() => {
     floating.before(switches);
     quick.style.cssText=floating.style.cssText;
     quick.style.cursor=floating.style.cursor='pointer';
-    check.id='nl-quick-toggle';check.type='checkbox';check.checked=opts().quick!==false;
+    check.id='nl-quick-toggle';check.type='checkbox';check.checked=opts().quick===true;
     check.onchange=()=>{saveOption('quick',check.checked);dismiss()};
     quick.prepend(check);switches.append(floating,quick);
     if(!available())return;
@@ -4851,7 +4851,7 @@ const nlScenes=(() => {
       e.preventDefault();e.stopPropagation();
       if(suppress||ball._nlMoved){suppress=false;return}
       if(active)toggleSelection();
-      else if(opts().quick!==false)openDial(ball);
+      else if(opts().quick===true)openDial(ball);
       else nlOpenPresetSwitcherPanel();
     });
     const old=ball._nlDragCleanup;
