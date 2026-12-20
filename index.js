@@ -3,7 +3,7 @@
    弹窗内检查是否最新、显示更新内容、可选更新。不会自动检测。 */
 (function() {
     "use strict";
-    var LOCAL_VERSION = "1.5.0";
+    var LOCAL_VERSION = "1.6.0";
     var EXT_NAME = "/nai-preset-switcher"; // 扩展文件夹名，服务端会补全为 third-party/<name>
     var PANEL_ID = "nai-lib-panel-v2";
     var BAR_ID = "nai-update-bar";
@@ -459,6 +459,90 @@
 
     function _saveNaiSettings() { X() }
 
+
+    function nlOriginalStore(action,key,value) {
+        return new Promise((resolve,reject)=>{
+            const req=indexedDB.open("nai_switcher_originals",1);
+            req.onupgradeneeded=()=>req.result.createObjectStore("files");
+            req.onerror=()=>reject(req.error);
+            req.onsuccess=()=>{
+                const db=req.result;
+                try {
+                    const tx=db.transaction("files",action==="get"?"readonly":"readwrite");
+                    const store=tx.objectStore("files");
+                    const op=action==="put"?store.put(value,key):store[action](key);
+                    tx.oncomplete=()=>resolve(op.result);
+                    tx.onabort=()=>reject(tx.error);
+                } catch(err){reject(err)}
+                finally {db.close()}
+            };
+        });
+    }
+    async function nlDiscardOriginal(key){
+        if(key) try {await nlOriginalStore("delete",key)}
+        catch(err){E("旧原图清理失败，请检查浏览器存储权限","warning")}
+    }
+    async function nlSavePicture(entry,previous,file,keep){
+        const old=previous && previous.originalKey;
+        const next={...entry};
+        if(file && keep){
+            next.originalKey=S();
+            try {await nlOriginalStore("put",next.originalKey,file)}
+            catch(err){throw new Error("无法保存原图，请检查浏览器可用空间或取消保留原图")}
+        } else if(file || !old) delete next.originalKey;
+        else next.originalKey=old;
+        try {await I.put(next)}
+        catch(err){if(next.originalKey!==old)await nlDiscardOriginal(next.originalKey);throw err}
+        if(old!==next.originalKey)await nlDiscardOriginal(old);
+    }
+    function nlOriginalToggle(container,parsed){
+        const settings=_getNaiSettings() || {};
+        const label=s.createElement("label"),check=s.createElement("input");
+        label.style.cssText="display:flex;align-items:center;gap:7px;font-size:13px;margin:10px 0;cursor:pointer";
+        check.type="checkbox";
+        check.checked=parsed ? parsed.keepOriginal ?? !!settings.keepOriginal : !!settings.keepOriginal;
+        label.append(check,parsed?"这张图保留原图（仅此浏览器）":"默认保留原图（仅此浏览器，不随迁移包导出）");
+        container.after(label);
+        check.onchange=()=>{
+            if(parsed)parsed.keepOriginal=check.checked;
+            else {settings.keepOriginal=check.checked;_saveNaiSettings()}
+        };
+        return check;
+    }
+    function nlOriginalActions(image,entry){
+        if(!entry.originalKey)return;
+        const row=s.createElement("div");
+        row.className="nl-btnrow";
+        image.after(row);
+        for(const action of ["查看原图","下载原图"]){
+            const button=s.createElement("button");
+            button.className="nl-btn ghost";
+            button.type="button";
+            button.textContent=action;
+            row.append(button);
+            button.onclick=async()=>{
+                button.disabled=true;
+                try {
+                    const file=await nlOriginalStore("get",entry.originalKey);
+                    if(!file)return E("此浏览器没有保存该原图，请双击预览图重新上传","warning");
+                    const url=URL.createObjectURL(file);
+                    if(action==="查看原图"){
+                        try {nlShowImagePreview(url,entry.name)}
+                        finally {setTimeout(()=>URL.revokeObjectURL(url),60000)}
+                    } else {
+                        const a=s.createElement("a");
+                        a.href=url;
+                        const ext=({ "image/jpeg":"jpg","image/png":"png","image/webp":"webp","image/gif":"gif","image/avif":"avif" })[file.type] || "img";
+                        a.download=file.name && /\.(png|jpe?g|webp|gif|avif|bmp|jfif)$/i.test(file.name)?file.name:(entry.name||"original")+"."+ext;
+                        row.append(a);a.click();a.remove();
+                        setTimeout(()=>URL.revokeObjectURL(url),10000);
+                    }
+                } catch(err){E("读取原图失败，请检查浏览器存储权限","error")}
+                finally {button.disabled=false}
+            };
+        }
+    }
+
     function nlShowImagePreview(e, t) {
         if (!e) return;
         var n = s.getElementById(r);
@@ -478,7 +562,9 @@
             try {
                 if (i) {
                     var o = await C(i);
-                    e.thumb = o, await I.put(e), E("预览图已更新", "success"), n && n(o), t && t.remove && t.remove()
+                    if (!o) throw new Error("无法读取图片");
+                    const keep=!!(_getNaiSettings() || {}).keepOriginal || confirm("同时保留这张原图吗？取消将只保存缩略图并移除旧原图。");
+                    await nlSavePicture({...e,thumb:o},e,i,keep), E("预览图已更新", "success"), n && n(o), t && t.remove && t.remove()
                 }
             } catch (e) {
                 E("图片处理失败", "error")
@@ -998,9 +1084,7 @@
             e = s.createElement("div"), e.id = "nl-floating-ball-v2", e.setAttribute("style", "position:fixed;width:46px;height:46px;border-radius:50%;z-index:99999;overflow:hidden;display:flex;align-items:center;justify-content:center;background:rgba(255,255,255,.92);border:1px solid rgba(124,108,255,.55);box-shadow:0 8px 22px rgba(40,55,70,.26);cursor:pointer;touch-action:none;user-select:none;-webkit-user-select:none;backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);"), s.body.appendChild(e);
             var t = _getNaiSettings(), n = t && t.floatingBallPos;
             n && "number" == typeof n.left && "number" == typeof n.top ? nlPositionFloatingBall(e, n.left, n.top) : nlPositionFloatingBall(e, (window.innerWidth || 360) - 64, (window.innerHeight || 640) - 138);
-            nlBindFloatingDrag(e), e.addEventListener("click", function(t) {
-                t.preventDefault(), t.stopPropagation(), e._nlMoved || nlOpenPresetSwitcherPanel()
-            })
+            nlBindFloatingDrag(e); nlScenes.bindBall(e);
         }
         var settings = _getNaiSettings() || {}, customImage = settings.floatingBallImage || "", r = nlCurrentPresetName(), a = null;
         try {
@@ -1672,17 +1756,19 @@
                 })
             },
             async del(e) {
+                const old = await I.get(e);
                 var ns = _getNaiSettings();
                 if (ns && ns.entries) {
                     delete ns.entries[e];
                     _saveNaiSettings();
                 } else {
                     const t = await L();
-                    return new Promise((n, r) => {
+                    await new Promise((n, r) => {
                         const i = t.transaction(a, "readwrite");
                         i.objectStore(a).delete(e), i.oncomplete = () => n(), i.onerror = e => r(e.target.error)
                     })
                 }
+                await nlDiscardOriginal(old && old.originalKey);
             }
         },
         j = "config_images";
@@ -1996,7 +2082,7 @@
                 }),
                 generated_placeholder_ids: standalone,
                 missing_vibe_ids: Object.keys(missingVibeIds),
-                switcher_entries: entries,
+                switcher_entries: entries.map(({originalKey,...entry})=>entry),
                 switcher_settings: (function() {
                     var ns = _getNaiSettings() || {};
                     return {
@@ -2081,7 +2167,10 @@
             originalEntryId && (importedEntryIdMap[originalEntryId] = restored.id);
             restored.source = restored.source || "迁移导入";
             restored.createdAt = restored.createdAt || Date.now();
+            delete restored.originalKey;
+            if(existing && existing.thumb===restored.thumb && existing.originalKey) restored.originalKey=existing.originalKey;
             await I.put(restored);
+            if(existing && existing.originalKey && !restored.originalKey) await nlDiscardOriginal(existing.originalKey);
             byName[restored.name.trim()] = restored;
             byId[restored.id] = restored;
             st && Y(restored.name, restored.positive || "", restored.negative || "")
@@ -2589,6 +2678,7 @@
             var floatingSettings = e.querySelector("#nl-floating-settings"), resultBox = e.querySelector("#nl-result");
             floatingSettings && floatingSettings.insertAdjacentHTML("afterend", '<div class="nl-field" id="nl-random-settings" style="margin-top:10px;border:1px solid rgba(120,140,160,.25);border-radius:10px;padding:10px;background:rgba(255,255,255,.5);"></div>');
             resultBox && resultBox.insertAdjacentHTML("beforebegin", '<div id="nl-transfer-actions" style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px;"><button class="nl-btn ghost" id="nl-package-import" style="font-size:13px!important;padding:9px!important;">导入</button><button class="nl-btn" id="nl-package-export" style="font-size:13px!important;padding:9px!important;">导出</button></div><input type="file" id="nl-package-file" accept=".zip,.json,application/zip,application/json" style="display:none;">');
+            nlScenes.renderOptions(floatingSettings);
             var packageImport = e.querySelector("#nl-package-import"), packageExport = e.querySelector("#nl-package-export"), packageFile = e.querySelector("#nl-package-file");
             packageImport && packageFile && (packageImport.addEventListener("click", function(){ packageFile.click() }), packageFile.addEventListener("change", async function(ev) {
                 var file = ev.target.files && ev.target.files[0];
@@ -2676,6 +2766,7 @@
             });
         }
 
+
         l && l.addEventListener("click", () => {
             c = {
                 source: "手动导入",
@@ -2704,7 +2795,7 @@
             const t = e.target.files[0];
             if (t) try {
                 const e = await C(t);
-                c && (c.thumb = e), B()
+                c && e && (c.thumb = e, c.originalFile = t), B()
             } catch (e) {
                 E("图片处理失败", "error")
             }
@@ -2778,6 +2869,7 @@
             });
             bindFields();
         })();
+        const originalCheck = nlOriginalToggle(e.querySelector(t ? "#nl-parse-thumb" : "#nl-image-url"),t);
         var ft = e.querySelector("#nl-floating-toggle");
         ft && ft.addEventListener("change", function() {
             nlSetFloatingEnabled(ft.checked)
@@ -2862,7 +2954,7 @@
                     naiParamsSelected: hasParsedOptions
                 };
             try {
-                await I.put(r);
+                await nlSavePicture(r,n,c && c.originalFile,originalCheck.checked);
                 var a = !1;
                 try {
                     W() && (Y(t, r.positive, r.negative), nlApplyPresetParams(r), a = !0)
@@ -2876,7 +2968,7 @@
     async function H(e) {
         E("解析中...", "info");
         try {
-            c = await T(e), c.positive || c.negative ? E("解析成功", "success") : E("未在图片中找到提示词元数据", "warning")
+            c = await T(e), c.originalFile = c.thumb ? e : null, c.positive || c.negative ? E("解析成功", "success") : E("未在图片中找到提示词元数据", "warning")
         } catch (e) {
             c = null, E("解析失败：" + (e && e.message ? e.message : e), "error")
         }
@@ -3806,6 +3898,7 @@ EX && EX.remove();
             });
             render();
         })();
+        nlOriginalActions(i.querySelector("#nl-dthumbimg"),n);
         const $ = i.querySelector("#nl-dthumbimg"),
             S = i.querySelector("#nl-dthumbfile");
         if ($) {
@@ -4368,6 +4461,637 @@ EX && EX.remove();
             t.appendChild(r)
         } catch (e) {}
     }
+const nlScenes=(() => {
+  const w = window.parent, doc = w.document;
+  const key = '__naiParagraphBridge';
+  if (typeof w[key]==='function') w[key]();
+  doc.querySelectorAll('.nai-scene-start,#nai-scene-picker').forEach(el=>el.remove());
+  const notify = text => {if(w.toastr?.info)w.toastr.info(text);else if(!active)w.alert(text)};
+  const make = (tag, text) => Object.assign(doc.createElement(tag), {textContent:text});
+  let busy=false, active=false;
+  const selected=new Map(),bar=make('div',''),list=make('div',''),roles=make('div','');
+  const stop=make('button','取消'),go=make('button','选段后继续'),traits=make('input','');
+  const config=()=>w.SillyTavern?.getContext()?.extensionSettings?.['st-chatu8'] || {};
+  const css=make('style',`
+#nai-scene-picker{--ink:#455363;--muted:#647486;--line:rgba(115,135,158,.25);--surface:rgba(255,255,255,.95);--field:#f2f5f9;--accent:#6956d8;font:14px/1.5 system-ui,sans-serif;box-shadow:0 12px 42px #18263833;text-align:left}
+#nai-scene-picker.dark{--ink:#e3e8ef;--muted:#bac6d3;--line:#ffffff24;--surface:rgba(26,30,38,.97);--field:#303642;--accent:#bfb5ff;color-scheme:dark}
+#nai-scene-picker,#nai-scene-picker *{box-sizing:border-box}
+#nai-scene-picker strong{font-size:14px;color:var(--ink)}
+#nai-scene-picker button,#nai-scene-picker summary{touch-action:manipulation;cursor:pointer;font:inherit;font-size:13px;color:var(--ink);padding:8px 6px;border-radius:11px;border:1px solid var(--line);background:var(--field);min-height:38px;margin:0}
+#nai-scene-picker button:disabled{opacity:.45;cursor:default}
+#nai-scene-picker button.primary:not(:disabled){background:#7564e9;color:white;border-color:transparent}
+#nai-scene-picker button:active:not(:disabled){filter:brightness(.92)}
+#nai-scene-picker .rows{overflow:auto;max-height:17vh;overscroll-behavior:contain}
+#nai-scene-picker .rows:empty{display:none}
+#nai-scene-picker summary,#nai-scene-picker .row{color:var(--accent);width:100%;text-align:left;margin-top:5px;overflow-wrap:anywhere}
+#nai-scene-picker .roles{color:var(--muted);font-size:12px;margin-top:6px}
+#nai-scene-picker label{display:inline-flex;align-items:center;gap:4px;min-height:30px}
+#nai-scene-picker input[type=checkbox]{accent-color:#7564e9}
+#nai-scene-picker .traits{display:block;width:100%;background:var(--field);border:1px solid var(--line);color:var(--ink);border-radius:11px;padding:9px;font-family:inherit;line-height:1.2;font-size:16px;margin:8px 0}
+#nai-scene-picker .traits::placeholder{color:var(--muted);font-size:12px}
+#nai-scene-picker .tools{display:grid;grid-template-columns:1fr 1.45fr 1.4fr;gap:6px}
+`);
+  doc.head.append(css);
+  bar.id='nai-scene-picker';list.className='rows';roles.className='roles';traits.className='traits';
+  traits.placeholder='可选 · 固定外貌，例如黑发蓝眼';
+  const groups=[],checkGroup=make('button','✓ 合为一张'),tools=make('div','');
+  let editing=-1,rootRef,chatRef;
+  tools.className='tools';
+  function button(b,primary=false){b.type='button';if(primary)b.className='primary';return b}
+  tools.append(button(stop),button(checkGroup,true),button(go,true));
+  const body=make('div','');
+  body.className='nai-scene-body';
+  body.append(list,roles,traits);
+  const toggle=button(make('button','详情 ▴'));
+  let expanded=false;
+  toggle.onclick=()=>{expanded=!expanded;place()};
+  tools.insertBefore(toggle,checkGroup);
+  bar.append(body,tools);
+  const marked=new Set();
+  function clearMarks(){
+    for(const el of marked)el.classList.remove('nai-scene-mark');
+    marked.clear();
+    w.CSS?.highlights?.delete('nai-scene-picked');
+  }
+  function paint(){
+    clearMarks();
+    const ranges=[];
+    for(const item of selected.values()){
+      if(item.node.nodeType===3&&w.Highlight&&w.CSS?.highlights){
+        const range=doc.createRange();
+        range.setStart(item.node,0);range.setEndAfter(item.last||item.node);ranges.push(range);
+      }else{
+        const el=item.node.nodeType===3?item.node.parentElement:item.node;
+        if(el){marked.add(el);el.classList.add('nai-scene-mark')}
+      }
+    }
+    if(ranges.length)w.CSS.highlights.set('nai-scene-picked',new w.Highlight(...ranges));
+  }
+  const force=(el,styles)=>{for(const [name,value] of Object.entries(styles))el.style.setProperty(name,value,'important')};
+  bar.className='nai-no-scene';
+  css.textContent+=`
+#nai-scene-picker{--ink:#283f3b;--muted:#56706a;--accent:#236957;--surface:#fcfbf6;--field:#edf2ed;--line:#698f8345;text-shadow:none;letter-spacing:normal;container-type:inline-size}
+#nai-scene-picker.dark{--ink:#eef5ef;--muted:#b2c9c0;--accent:#91dfc4;--surface:#202c2b;--field:#2c3a38;--line:#b4dac637}
+#nai-scene-picker .tools{align-items:center;border-top:1px solid var(--line);background:transparent}
+#nai-scene-picker button,#nai-scene-picker summary{appearance:none;box-shadow:none;text-shadow:none;font:500 13px/1.45 system-ui,sans-serif;border:none;border-radius:7px;letter-spacing:0}
+#nai-scene-picker .tools button{background:transparent;color:var(--muted);min-height:38px}
+#nai-scene-picker .nai-scene-body{border:1px solid var(--line);color:var(--ink);margin-bottom:6px}
+#nai-scene-picker .row,#nai-scene-picker summary{background:transparent;border-bottom:1px solid var(--line);text-align:left;color:var(--muted)}
+#nai-scene-picker .traits{margin-bottom:0}
+#nai-scene-picker .tools button:first-child{font-size:21px}
+#nai-scene-picker .tools button:nth-child(2){color:var(--accent)}
+#nai-scene-picker .tools button.primary:enabled{background:#225e50;color:white;border-radius:22px}
+#nai-scene-picker.dark .tools button.primary:enabled{background:#a4e2cc;color:#193f35}
+#nai-scene-picker .roles label{padding:3px 8px;background:var(--field);border-radius:7px}
+#nai-scene-picker .roles input{accent-color:#287663}
+
+`;
+  force(bar,{position:'static',inset:'auto',transform:'none',translate:'none',margin:'9px 0',padding:'0',width:'100%','max-width':'600px','max-height':'none',height:'auto',overflow:'visible','flex-direction':'column','box-shadow':'none','backdrop-filter':'none',background:'transparent',border:'0','border-radius':'0'});
+  force(body,{background:'var(--surface)',padding:'9px','border-radius':'14px'});
+  force(body,{'min-height':'0',overflow:'auto','overscroll-behavior':'contain',flex:'1 1 auto'});
+  force(tools,{display:'grid',flex:'none',gap:'3px','grid-template-columns':'minmax(0,1fr) minmax(0,1.45fr) minmax(0,1.4fr)','padding-top':'7px',position:'static',visibility:'visible',opacity:'1'});
+  for(const b of [stop,checkGroup,go])force(b,{display:'block',position:'static',visibility:'visible','min-width':'0',width:'100%',height:'auto','white-space':'normal','line-height':'1.3','padding-inline':'2px'});
+  function place(){
+    if(!active||!bar.isConnected)return;
+    const h=w.visualViewport?.height||w.innerHeight;
+    const folded=!expanded;
+    force(body,{display:folded?'none':'block'});
+    force(toggle,{display:'block','white-space':'nowrap',padding:'0','min-width':'0'});
+    toggle.textContent=expanded?'收起':selected.size?selected.size+' 段':'详情';
+    const arrow=make('span','');
+    arrow.setAttribute('aria-hidden','true');
+    arrow.style.cssText='display:inline-block;margin-left:6px;vertical-align:middle;width:0;height:0;border-left:4px solid transparent;border-right:4px solid transparent;border-top:6px solid currentColor;transform:rotate('+(expanded?180:0)+'deg)';
+    toggle.append(arrow);
+    toggle.setAttribute('aria-expanded',String(expanded));
+    toggle.title='查看选段、分组和角色设置';
+    force(tools,{'grid-template-columns':'36px 1fr 1.38fr 1.22fr','padding-top':'4px'});
+    stop.textContent=editing<0?'×':'↶';stop.title=editing<0?'退出选段':'撤销修改';stop.setAttribute('aria-label',stop.title);
+    go.textContent=groups.length?'生成'+groups.length+'张':'生成';
+    force(body,{'max-height':Math.max(100,h*.36)+'px'});
+  }
+  function showPicker(){
+    if(!css.isConnected)doc.head.append(css);
+    const item=ordered().at(-1)||groups.at(-1)?.at(-1);
+    if(!item||!rootRef?.isConnected){
+      if(bar.parentNode!==doc.body)doc.body.append(bar);
+      force(bar,{display:'none'});
+      return;
+    }
+    const anchor=item.anchor||item.node;
+    if(anchor===rootRef||!rootRef.contains(anchor)){
+      if(bar.parentNode!==rootRef)rootRef.append(bar);
+    }else if(anchor.nextSibling!==bar)anchor.after(bar);
+    force(bar,{display:'flex',visibility:'visible',opacity:'1','pointer-events':'auto'});
+    place();
+  }
+  function watchLayout(){
+    const opts={signal:controller.signal,passive:true};
+    w.addEventListener('resize',place,opts);
+    w.visualViewport?.addEventListener('resize',place,opts);
+    w.visualViewport?.addEventListener('scroll',place,opts);
+    const resize=w.ResizeObserver && new w.ResizeObserver(place);
+    resize?.observe(bar);
+    controller.signal.addEventListener('abort',()=>resize?.disconnect());
+  }
+  function ordered(){return [...selected.values()].sort((a,b)=>a.node.compareDocumentPosition(b.node)&4?-1:1)}
+  function reset(){selected.clear();groups.length=0;editing=-1;rootRef=null}
+  const normalizeName=value=>String(value||'').replace(/\s+/g,'').toLowerCase();
+  const roleRules=new WeakMap();
+  function matchRoles(){
+    const lines=[...groups.flat(),...selected.values()].map(item=>normalizeName(item.text));
+    for(const check of roles.querySelectorAll('input[type=checkbox]')){
+      const rule=roleRules.get(check);
+      if(!rule||rule.manual)continue;
+      check.checked=rule.names.some(name=>lines.some(line=>line.includes(name)));
+    }
+  }
+  function refresh(){
+    if(opts().roles!==false)matchRoles();
+    list.replaceChildren();
+    list.style.maxHeight='17dvh';
+    ordered().forEach(({node,text},i)=>{
+      const row=button(make('button',(i+1)+' · '+text.slice(0,25)+(text.length>25?'…':'')+' ×'));
+      row.className='row';
+      row.onclick=()=>{selected.delete(node);refresh()};list.append(row);
+    });
+    groups.forEach((group,index)=>{
+      const box=make('details',''),summary=make('summary','第 '+(index+1)+' 张 · '+group.length+' 段 · '+group[0].text.slice(0,12)+'…');
+      box.append(summary);
+      group.forEach(it=>{const p=make('div',it.text);p.style.cssText='margin:5px 0;overflow-wrap:anywhere';box.append(p)});
+      const edit=button(make('button','修改')),del=button(make('button','删除这组'));
+      edit.disabled=del.disabled=!!selected.size||editing>=0;
+      edit.onclick=()=>{expanded=false;editing=index;group.forEach(it=>selected.set(it.node,it));refresh()};
+      del.onclick=()=>{groups.splice(index,1);refresh()};
+      box.append(edit,del);list.append(box);
+    });
+    list.scrollTop=0;body.scrollTop=0;
+    checkGroup.disabled=!selected.size;
+    checkGroup.textContent=editing<0?'✓ 合为一张':'✓ 保存修改';
+    go.disabled=!groups.length||!!selected.size||editing>=0;
+    for(const b of [go,checkGroup])b.style.opacity=b.disabled?'.45':'1';
+    if(!selected.size&&!groups.length)rootRef=null;paint();if(active)showPicker();
+  }
+  checkGroup.onclick=()=>{
+    if(!selected.size)return;
+    if(editing<0)groups.push(ordered());else groups[editing]=ordered();
+    expanded=false;editing=-1;selected.clear();refresh();
+  };
+  const context=()=>w.SillyTavern?.getContext();
+  const boundHere=(preset,ctx)=>!!ctx?.chatId&&preset?.bindChatId===ctx.chatId&&(!preset.bindCharacterCard||preset.bindCharacterCard===ctx.name2);
+  const entryId=e=>typeof e==='string'?e:e?.characterPresetName||e?.name||e?.presetName;
+  const chatEvents=context()?.eventSource,chatEvent=context()?.eventTypes?.CHAT_CHANGED;
+  function onChat(){if(active)cancel()}
+  if(chatEvent&&chatEvents?.on){chatEvents.on(chatEvent,onChat);onChat()}
+  function prepare(){
+
+    reset();refresh();roles.replaceChildren();traits.value='';
+    const st=config(),ctx=context(),all=st.characterEnablePresets||{};
+    const sets=Object.values(all),bound=sets.filter(p=>p?.bindChatId);
+    const current=boundHere(all[st.characterEnablePresetId],ctx)?all[st.characterEnablePresetId]:bound.find(p=>boundHere(p,ctx));
+    const reserved=new Set(bound.flatMap(p=>(p.characters||[]).map(entryId)));
+    const ids=new Set((current||all[st.characterEnablePresetId])?.characters?.map(entryId)||[]);
+    const people=Object.entries(st.characterPresets||{}).filter(([id,c])=>c&&typeof c==='object'&&id.trim()&&(current?ids.has(id):!reserved.has(id)));
+    const enabled=people.filter(([id])=>ids.has(id));
+    const others=people.filter(([id])=>!ids.has(id));
+    function renderPeople(parent,items){
+      for(const [id,c] of items){
+        const name=String(c.nameCN||c.nameEN||id).split('|')[0].trim()||id;
+        const label=make('label',''),check=make('input','');
+        check.type='checkbox';check.value=name;const aliases=[c.nameCN,c.nameEN].flatMap(x=>String(x||'').split('|')).map(normalizeName).filter(Boolean);
+        const rule={names:aliases.length?aliases:[normalizeName(id)],manual:false};
+        roleRules.set(check,rule);
+        check.onchange=()=>{rule.manual=true};
+        check.dataset.appearance=[c.characterTraits,c.facialFeatures].filter(x=>typeof x==='string'&&x.trim()).join(', ');
+        label.style.marginRight='6px';label.append(check,' '+name);parent.append(label);
+      }
+    }
+    if(enabled.length){
+      roles.append(make('span','当前启用 · '));renderPeople(roles,enabled);
+    }
+    if(others.length){
+      const box=make('details','');box.open=!enabled.length;
+      box.append(make('summary','角色库 · 仅本次参考（'+others.length+'）'));
+      renderPeople(box,others);roles.append(box);
+    }
+    if(!people.length)roles.append(make('span','本档暂无可用角色，可手填外貌'));
+    chatRef=w.SillyTavern?.getContext()?.chatId;
+  }
+  function cancel(){observer.disconnect();active=false;markBall();expanded=false;clearMarks();bar.remove();reset();traits.value='';roles.replaceChildren();list.replaceChildren()}
+  stop.onclick=()=>{if(editing<0)return cancel();editing=-1;selected.clear();refresh()};
+  go.onclick=async()=>{
+    if(busy||!groups.length||selected.size||editing>=0)return;
+    const items=groups.flat(),root=rootRef;
+    bar.remove();clearMarks();
+    const currentText=root?.textContent?.replace(/\s/g,'')||'';
+    if(chatRef!==context()?.chatId||!root?.isConnected||items.some(x=>!root.contains(x.node)||!currentText.includes(x.text.replace(/\s/g,'')))){cancel();return notify('聊天内容已变化，请重新选段')}
+    const names=Array.from(roles.querySelectorAll('input:checked'),x=>x.value+(x.dataset.appearance?'（'+x.dataset.appearance+'）':''));
+    const demand=[
+      opts().continuity===false?'':'根据所选场景之前的正文延续每个人最近明确的穿搭和配饰，换装或摘下后按新的状态描绘，不要把后续造型提前。',
+      config().defaultImageDemand||'',
+      '本次按下列 '+groups.length+' 组场景配图，每组只生成一张。按编号在同一个 <images> 中输出 '+groups.length+' 个独立 <image>，每组沿用当前预设的定位和标签格式。组内各段共同描述同一场景，综合环境、人物和动作，选择一个最有代表性的瞬间，画成单幅画面。不要按段拆图、拼图、分格或合并不同组。每张用该组最后一段的原文定位，插在该段之后。',
+      '根据整楼正文、上下文、世界书和角色资料辨认代词。每张图都完整重复该人物的固定外貌标签，发色、瞳色、发型和特征保持一致，禁止因光照改变固有颜色。仅描绘该组所选瞬间的在场人物。',
+      names.length?'以下是人物身份参考，仅在出场时使用其角色资料：'+names.join('、'):'',
+      traits.value.trim()?'本次固定外貌：'+traits.value.trim():'',
+      ...groups.map((group,i)=>'【第'+(i+1)+'张 · 共'+group.length+'段 · 合成一幅】\n'+group.map(it=>it.text).join('\n\n')+'\n【第'+(i+1)+'张结束】')
+    ].filter(Boolean).join('\n\n');
+    busy=true;
+    try {if(await send(root,demand,items[0].x,items[0].y)){if(opts().exit===false&&active){expanded=false;prepare()}else cancel()}}
+    catch(err){notify('未能打开智绘姬，请检查点击触发设置')}
+    finally{busy=false;if(active)showPicker()}
+  };
+  const controller=new w.AbortController();
+  const opts=()=>_getNaiSettings()?.sceneOptions||{};
+  const available=()=>!!W()&&!context()?.extensionSettings?.disabledExtensions?.some(x=>x.split('/').pop()==='st-chatu8');
+  const enabled=()=>available()&&opts().enabled!==false;
+  const shades=['#a8cfac','#a4c7df','#e7b7c7'];
+  const tint=()=>/^#[0-9a-f]{6}$/i.test(opts().color)?opts().color:shades[0];
+  function saveOption(k,v){
+    const ns=_getNaiSettings();if(!ns)return;
+    ns.sceneOptions={...opts(),[k]:v};_saveNaiSettings();
+  }
+  const skin=make('style','');
+  doc.head.append(skin);
+  function colorize(c=tint()){
+    const next='::highlight(nai-scene-picked){background-color:'+c+'40} #chat .mes_text .nai-scene-mark,.nl-sc-preview{box-shadow:-3px 0 '+c+';background:linear-gradient(90deg,'+c+'40,'+c+'0e)} #nl-floating-ball-v2.nl-selecting{outline:3px solid '+c+'}';
+    if(skin.textContent!==next)skin.textContent=next;
+  }
+  colorize();
+  css.textContent+=`
+#nl-floating-ball-v2{-webkit-touch-callout:none}
+#nl-floating-ball-v2.nl-selecting:after{content:"✎";display:grid;place-items:center;position:absolute;inset:0;background:#152b39aa;color:white;font:26px system-ui}
+#nl-quick{position:fixed;inset:0;pointer-events:none;z-index:100009}
+#nl-quick button{position:absolute;pointer-events:auto;appearance:none;box-sizing:border-box;width:38px;height:38px;min-width:0;min-height:0;padding:0;margin:0;display:grid;place-items:center;background:transparent!important;border:none!important;border-radius:0;box-shadow:none!important;color:#49546a;cursor:pointer;touch-action:manipulation;transition:transform .15s}
+#nl-quick button svg{filter:drop-shadow(0 0 1px white) drop-shadow(0 0 2px white)}
+#nl-quick.dark button{color:#edf0fe}
+#nl-quick.dark button svg{filter:drop-shadow(0 0 2px #24263a) drop-shadow(0 0 1px #24263a)}
+#nl-quick button:hover,#nl-quick button:focus-visible{transform:scale(1.13);color:#8677bd}
+#nl-quick button:active{transform:scale(.94)}
+#nl-sc-options>label{position:absolute;right:12px;top:7px;gap:6px}
+#nl-sc-options details[open]>label:first-of-type{border-top:1px solid #8093a833;margin-top:4px}
+#nl-sc-options{position:relative;margin-top:10px;padding:8px 12px;border:1px solid #8093a844;border-radius:12px;font:13px/1.5 system-ui}
+#nl-sc-options label{display:flex;align-items:center;justify-content:space-between;min-height:36px;cursor:pointer}
+#nl-sc-options input[type=checkbox]{appearance:auto;width:17px;height:17px;accent-color:#7864d6}
+#nl-sc-options .palette{display:flex;gap:9px;flex-wrap:wrap;align-items:center;margin:9px 0}
+#nl-sc-options .palette button[data-color],#nl-sc-options input[type=color]{box-sizing:border-box;width:27px;height:27px;min-width:0;padding:0;border:1px solid #8898ab55;border-radius:50%;cursor:pointer}
+#nl-sc-options .palette button[aria-pressed=true]{outline:2px solid currentColor;outline-offset:2px}
+#nl-sc-options input[type=color]{border-radius:6px;overflow:hidden}
+#nl-sc-options .nl-sc-preview{padding:8px;margin:8px 0 0 3px;border-radius:4px}
+`;
+
+  function renderOptions(anchor){
+    if(!anchor)return;
+    const quick=make('label','单击悬浮球展开快捷菜单'),check=make('input','');
+    const floating=anchor.querySelector('#nl-floating-toggle').closest('label');
+    const switches=make('div','');
+    switches.style.cssText='display:flex;align-items:center;flex-wrap:wrap;gap:6px 16px;justify-content:flex-end;margin-left:auto';
+    floating.parentElement.style.flexWrap='wrap';
+    floating.before(switches);
+    quick.style.cssText=floating.style.cssText;
+    quick.style.cursor=floating.style.cursor='pointer';
+    check.id='nl-quick-toggle';check.type='checkbox';check.checked=opts().quick!==false;
+    check.onchange=()=>{saveOption('quick',check.checked);dismiss()};
+    quick.prepend(check);switches.append(floating,quick);
+    if(!available())return;
+    const section=make('section','');section.id='nl-sc-options';
+    const details=make('details',''),title=make('summary','段落配图');
+    title.style.cssText='cursor:pointer;font-weight:600;line-height:34px;margin-right:76px';
+    details.append(title);
+    for(const [key,text] of [['enabled','启用'],['hold','长按悬浮球选段 · 0.4 秒'],['roles','按正文自动勾选角色'],['exit','提交生图后退出选段'],['continuity','按上下文延续穿搭与配饰']]){
+      const label=make('label',text),input=make('input','');input.type='checkbox';input.checked=opts()[key]!==false;
+      input.onchange=()=>{saveOption(key,input.checked);if(!enabled()&&active)cancel();mount()};
+      if(key==='enabled'){
+        input.setAttribute('aria-label','启用段落配图');label.prepend(input);section.append(label);
+      }else{label.append(input);details.append(label)}
+    }
+    const palette=make('div',''),custom=make('input',''),resetColor=button(make('button','恢复默认'));
+    custom.type='color';custom.title='自定义选段颜色';custom.setAttribute('aria-label',custom.title);
+    palette.className='palette';
+    function update(c,save){
+      if(save)saveOption('color',c);
+      colorize(c);custom.value=c;
+      for(const b of palette.querySelectorAll('button[data-color]'))b.setAttribute('aria-pressed',String(b.dataset.color===c));
+    }
+    shades.forEach((c,i)=>{
+      const b=button(make('button',''));b.dataset.color=c;b.style.background=c;
+      b.title=['嫩绿','淡蓝','樱花粉'][i];b.setAttribute('aria-label',b.title);
+      b.onclick=()=>update(c,true);palette.append(b)
+    });
+    custom.oninput=()=>update(custom.value,true);custom.onchange=custom.oninput;
+    resetColor.className='nl-btn ghost';resetColor.onclick=()=>update(shades[0],true);
+    palette.append(custom);update(tint(),false);
+    section.append(details);details.append(make('strong','选段颜色'),palette,make('div',''));details.lastChild.className='nl-sc-preview';details.lastChild.textContent='轻点正文，选中的段落会这样显示。';
+    resetColor.style.cssText='margin:0 0 0 auto;flex:0 0 auto!important;width:auto!important;border-radius:8px!important;padding:6px 10px!important;font-size:12px!important';palette.append(resetColor);anchor.after(section);
+  }
+  let dial=null;
+  function dismiss(){dial?.remove();dial=null}
+  function markBall(){doc.getElementById('nl-floating-ball-v2')?.classList.toggle('nl-selecting',active)}
+  function toggleSelection(){
+    dismiss();
+    if(active){if(!busy)cancel();return}
+    if(enabled())enter();
+  }
+  async function randomArtist(){
+    const ns=_getNaiSettings()||{},group=nlRandomPools('artist').find(g=>g.id===ns.randomArtistPoolId);
+    const items=(await I.all()).filter(x=>!group||group.items.includes(x.id));
+    const choice=nlPickDifferent(items,nlCurrentPresetName(),x=>x.name);
+    if(choice)applyPresetEntry(choice);else notify('当前随机范围里没有收藏');
+  }
+  function openDial(ball){
+    if(dial){dismiss();return}
+    const rect=ball.getBoundingClientRect(),x=rect.left+rect.width/2,y=rect.top+rect.height/2;
+    const sx=x>w.innerWidth/2?-1:1,sy=y>w.innerHeight/2?-1:1;
+    dial=make('div','');dial.id='nl-quick';dial.classList.toggle('dark',_getNaiSettings()?.theme==='dark');
+    const actions=[['段落配图','pen-nib',toggleSelection],['切换预设','images',nlOpenPresetSwitcherPanel],['随机画师','shuffle',randomArtist],['设置','sliders',()=>{nlOpenPresetSwitcherPanel();M('parse');doc.getElementById('nl-floating-settings')?.scrollIntoView({block:'nearest'})}]];
+    if(!enabled())actions.shift();
+    const radius=actions.length===4?90:72;
+    actions.forEach(([text,icon,fn],i)=>{
+      const b=button(make('button',''));b.title=text;b.setAttribute('aria-label',text);
+      const symbol=doc.createElementNS('http://www.w3.org/2000/svg','svg');
+      const paths={'pen-nib':'M4 20l3-10 9-5 3 3-5 9-10 3 6-6 M15 4l2-2 5 5-2 2 M12 12a1 1 0 1 1-2 0 1 1 0 1 1 2 0','images':'M4 4h16v16H4z M4 16l5-5 5 5 3-3 3 3 M17 8a1 1 0 1 1-2 0 1 1 0 1 1 2 0','shuffle':'M3 6h3c5 0 7 12 12 12h3m-3-3 3 3-3 3 M3 18h3q2 0 4-3m4-6q2-3 4-3h3m-3-3 3 3-3 3','sliders':'M3 6h4m4 0h10M3 12h11m4 0h3M3 18h4m4 0h10 M7 4h4v4H7z M14 10h4v4h-4z M7 16h4v4H7z'};
+      symbol.setAttribute('viewBox','0 0 24 24');symbol.style.cssText='width:19px;height:19px;stroke:currentColor;stroke-width:1.7;fill:none;stroke-linejoin:round;stroke-linecap:round';
+      const path=doc.createElementNS(symbol.namespaceURI,'path');path.setAttribute('d',paths[icon]);symbol.append(path);b.prepend(symbol);
+      const angle=i*Math.PI/(2*(actions.length-1));
+      const left=x+sx*radius*Math.sin(angle),top=y+sy*radius*Math.cos(angle);
+      b.style.left=Math.max(3,Math.min(left-19,w.innerWidth-41))+'px';b.style.top=Math.max(3,Math.min(top-19,w.innerHeight-41))+'px';
+      b.onclick=ev=>{ev.stopPropagation();dismiss();fn()};dial.append(b);
+    });
+    doc.body.append(dial);
+  }
+  const events={capture:true,signal:controller.signal};
+  doc.addEventListener('pointerdown',e=>{if(!e.target.closest('#nl-quick,#nl-floating-ball-v2'))dismiss()},events);
+  doc.addEventListener('keydown',e=>{if(e.key==='Escape'){if(dial)dismiss();else if(active&&!busy)cancel()}},events);
+  w.addEventListener('resize',()=>{
+    const ball=doc.getElementById('nl-floating-ball-v2');
+    if(!ball||ball.style.display==='none')return;
+    nlPositionFloatingBall(ball,ball.offsetLeft,ball.offsetTop);
+    if(dial){dismiss();openDial(ball)}
+  },events);
+  function bindBall(ball){
+    let timer,down,suppress=false;
+    const stopTimer=()=>w.clearTimeout(timer);
+    ball.setAttribute('role','button');ball.tabIndex=0;
+    ball.addEventListener('pointerdown',e=>{
+      if(!e.isPrimary||e.button!==0)return;
+      stopTimer();suppress=false;down=e;
+      if(enabled()&&opts().hold!==false)timer=w.setTimeout(()=>{
+        if(!down||!ball.isConnected||ball._nlMoved)return;
+        suppress=true;toggleSelection();
+      },400);
+    });
+    const move=e=>{
+      if(down&&e.pointerId===down.pointerId&&Math.hypot(e.clientX-down.clientX,e.clientY-down.clientY)>5){
+        suppress=true;stopTimer();dismiss()
+      }
+    };
+    const end=e=>{if(down&&e.pointerId===down.pointerId){stopTimer();down=null}};
+    w.addEventListener('pointermove',move,true);w.addEventListener('pointerup',end,true);w.addEventListener('pointercancel',end,true);
+    ball.addEventListener('contextmenu',e=>{if(enabled()&&opts().hold!==false)e.preventDefault()});
+    ball.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();suppress=false;ball.click()}});
+    ball.addEventListener('click',e=>{
+      e.preventDefault();e.stopPropagation();
+      if(suppress||ball._nlMoved){suppress=false;return}
+      if(active)toggleSelection();
+      else if(opts().quick!==false)openDial(ball);
+      else nlOpenPresetSwitcherPanel();
+    });
+    const old=ball._nlDragCleanup;
+    ball._nlDragCleanup=()=>{old?.();stopTimer();dismiss();w.removeEventListener('pointermove',move,true);w.removeEventListener('pointerup',end,true);w.removeEventListener('pointercancel',end,true)};
+    markBall();
+  }
+
+  watchLayout();
+  function enter(){
+    if(busy||active||!enabled())return;
+    const panel=doc.getElementById('nai-lib-panel-v2');
+    try{
+      if(!active||!bar.isConnected)prepare();
+      bar.classList.toggle('dark',panel?panel.classList.contains('nl-dark'):!!w.matchMedia?.('(prefers-color-scheme: dark)').matches);
+      if(!bar.isConnected)doc.body.append(bar);
+      active=true;markBall();
+      const chat=doc.getElementById('chat');
+      if(chat)observer.observe(chat,{childList:true,subtree:true});
+      if(panel && panel.style.display!=='none'){
+        if(typeof panel._nlClosePresetSwitcherPanel==='function')panel._nlClosePresetSwitcherPanel();
+        else panel.querySelector('.nl-close')?.click();
+      }
+      if(panel&&panel._nlClosePresetSwitcherPanel&&w.getComputedStyle(panel).display!=='none'){cancel();return}
+      showPicker();
+      notify('轻点正文选段，再点 ✓ 合为一张。点悬浮球或按 Esc 退出');
+    }catch(err){cancel();w.alert('段落配图打开失败 · '+err.message)}
+  }
+  function mount(){
+    if(!active||busy)return;
+    if(rootRef&&!rootRef.isConnected){cancel();return}
+    if(!bar.isConnected)showPicker();
+  }
+  const observer=new w.MutationObserver(mount);
+
+  function paragraph(event,root){
+    const x=event.clientX,y=event.clientY;
+    const pos=doc.caretPositionFromPoint?.(x,y);
+    const range=pos?null:doc.caretRangeFromPoint?.(x,y);
+    const hit=pos?.offsetNode||range?.startContainer;
+    const offset=pos?.offset??range?.startOffset;
+    if(hit?.nodeType!==3||!root.contains(hit)||!event.target.contains(hit)||bar.contains(hit))return null;
+    // Caret APIs snap blank areas to the nearest character. Check its actual bounds.
+    const probe=doc.createRange();
+    const onText=[offset,offset-1].some(i=>{
+      if(!hit.data[i]?.trim())return false;
+      probe.setStart(hit,i);probe.setEnd(hit,i+1);
+      return Array.from(probe.getClientRects()).some(r=>x>=r.left&&x<r.right&&y>=r.top&&y<r.bottom);
+    });
+    if(!onText)return null;
+    const blocks='p,li,blockquote,h1,h2,h3,h4,h5,h6,div,section,article';
+    const el=hit.parentElement.closest(blocks);
+    const block=el&&root.contains(el)?el:root;
+    if(block!==root&&!block.querySelector(blocks+',br'))return {node:block,text:(block.innerText||block.textContent).trim()};
+    const walk=doc.createTreeWalker(block,5,{acceptNode:n=>bar.contains(n)?2:1});
+    let line='',found=false,node,first,last;
+    while((node=walk.nextNode())){
+      if(node.nodeType===1&&node.matches(blocks+',br')){
+        if(found)break;
+        line='';first=last=null;continue;
+      }
+      if(node.nodeType===3){
+        if(node.parentElement.closest('button,script,style,[hidden],.nai-no-scene'))continue;
+        if(node.parentElement.closest(blocks)!==block)continue;
+        last=node;first ||= node;if(node===hit)found=true;
+        line+=node.nodeValue;
+      }
+    }
+    return found?{node:first,last,anchor:node?.nodeName==='BR'&&node.parentElement===block?node:block,text:line.trim()}:null;
+  }
+  const menu=()=>doc.querySelector('.st-chatu8-click-trigger-bubble');
+  async function send(root,text,x,y){
+    const st=w.SillyTavern?.getContext()?.extensionSettings?.['st-chatu8'];
+    if(!st)return notify('请先启用智绘姬');
+    if(menu()||doc.querySelector('.st-chatu8-popup-textarea'))return notify('请先关闭智绘姬弹窗');
+    const temp=(name,fn,value=true)=>{
+      const had=Object.hasOwn(st,name),old=st[name];
+      try {st[name]=value;return fn()} finally {if(had)st[name]=old;else delete st[name]}
+    };
+    const mute=make('style','.st-chatu8-click-trigger-overlay,.st-chatu8-click-trigger-bubble{opacity:0!important;pointer-events:none!important;transition:none!important;animation:none!important}');
+    doc.head.append(mute);
+    try{
+    const floor=root.closest('.mes')?.getAttribute('mesid');
+    const stillHere=()=>active&&root.isConnected&&chatRef===context()?.chatId&&root.closest('.mes')?.getAttribute('mesid')===floor;
+    const trigger=ev=>temp('clickTriggerEnabled',()=>root.dispatchEvent(ev));
+    trigger(new w.MouseEvent('dblclick',{clientX:x,clientY:y,bubbles:false}));
+    for(let i=0;i<3&&!menu();i++){
+      if(!stillHere())return;
+      for(const type of ['touchstart','touchend']){
+        const ev=new w.Event(type,{cancelable:true});
+        const point={clientX:x,clientY:y,pageX:x+w.scrollX,pageY:y+w.scrollY,identifier:0,target:root};
+        Object.defineProperties(ev,{touches:{value:type==='touchstart'?[point]:[]},changedTouches:{value:[point]},targetTouches:{value:type==='touchstart'?[point]:[]}});
+        trigger(ev);
+      }
+      if(!menu())await new Promise(done=>setTimeout(done,45));
+    }
+    if(!stillHere())return;
+    const button=Array.from(menu()?.querySelectorAll('button')||[]).find(b=>b.textContent.trim()==='图片生成');
+    if(!button)return notify('请开启智绘姬的点击触发，等待 3 秒再选段');
+    // 智绘姬 3.2.6 在首次 await 之前读取本次需求。
+    temp('defaultImageDemand',()=>temp('imageGenDemandEnabled',()=>button.click(),false),text);
+    return true;
+    }finally{
+      const closing=menu()?.closest('.st-chatu8-click-trigger-overlay.closing');
+      if(closing)force(closing,{opacity:'0','pointer-events':'none',transition:'none',animation:'none'});
+      mute.remove();
+    }
+  }
+  function pick(event){
+    if(!active||busy||bar.contains(event.target)||!event.target.closest||event.target.closest('button,a,input,select,textarea,summary,pre,code,img,video,.st-chatu8-image-container,[data-st-chatu8],[contenteditable=true]'))return;
+    const root=event.target.closest('#chat .mes[mesid] .mes_text');
+    if(!root)return;
+    const item=paragraph(event,root);
+    if(!item?.text)return;
+    event.preventDefault();event.stopImmediatePropagation();
+    if(rootRef && rootRef!==root)return notify('智绘姬每次定位一楼，请先提交当前楼的选段');
+    expanded=false;rootRef=root;
+    if(selected.has(item.node))selected.delete(item.node);
+    else selected.set(item.node,{...item,x:event.clientX,y:event.clientY});
+    refresh();
+  }
+  let touch=null,lastTap=null;
+  function begin(e){
+    touch=active && e.touches.length===1 && e.target.closest?.('#chat .mes_text') ? e.touches[0] : null;
+  }
+  function end(e){
+    const a=touch,b=e.changedTouches[0];touch=null;
+    if(!active||!a||!b||e.touches.length||a.identifier!==b.identifier||Math.hypot(b.clientX-a.clientX,b.clientY-a.clientY)>10||w.getSelection()?.toString())return;
+    lastTap={target:e.target,time:Date.now()};
+    pick({target:e.target,clientX:b.clientX,clientY:b.clientY,preventDefault:()=>e.preventDefault(),stopImmediatePropagation:()=>e.stopImmediatePropagation()});
+  }
+  function click(e){
+    if(lastTap?.target===e.target&&Date.now()-lastTap.time<550)return;
+    if(!w.getSelection()?.toString())pick(e);
+  }
+  doc.addEventListener('touchstart',begin,{capture:true,passive:true});
+  doc.addEventListener('touchend',end,{capture:true,passive:false});
+  doc.addEventListener('click',click,true);
+// Only remount exact local cache hits in vacant native slots. Never trigger generation.
+  function watchImageSlots(){
+    const selector='button.st-chatu8-image-button[data-link][data-request-id]';
+    const signal=controller.signal;
+    const timers=new Map(),owned=new Map();
+    function read(db,id){
+      return new Promise((resolve,reject)=>{
+        const req=db.transaction('tupianhuancun','readonly').objectStore('tupianhuancun').get(id);
+        req.onsuccess=()=>resolve(req.result);
+        req.onerror=()=>reject(req.error);
+      });
+    }
+    function openGallery(){
+      return new Promise((resolve,reject)=>{
+        const req=w.indexedDB.open('chatu8_gallery');
+        req.onupgradeneeded=()=>req.transaction.abort();
+        req.onerror=()=>reject(req.error);
+        req.onsuccess=()=>resolve(req.result);
+      });
+    }
+    function available(btn){
+      if(signal.aborted||!btn.isConnected||!btn.closest('#chat .mes[mesid] .mes_text')||btn.hasAttribute('data-loading')||btn.dataset.activeMode==='video')return false;
+      const span=btn.nextElementSibling;
+      if(span?.matches('.st-chatu8-image-span'))return span.dataset.requestId===btn.dataset.requestId&&!span.children.length;
+      return !Array.from(btn.closest('.mes_text').querySelectorAll('span[data-request-id]')).some(s=>s.dataset.requestId===btn.dataset.requestId);
+    }
+    function release(img,url){
+      w.URL.revokeObjectURL(url);owned.delete(img);
+    }
+    async function recover(){
+      if(!enabled())return;
+      const crypto=w.stChatu8CryptoJS||w.CryptoJS,st=config();
+      if(!crypto?.MD5||!w.indexedDB||String(st.collapseImage)==='true'||String(st.scriptEnabled)==='false'||String(st.jiuguanchucun)==='true')return;
+      const ctx=context(),chat=ctx?.chatId;
+      if(!chat)return;
+      const jobs=Array.from(doc.querySelectorAll('#chat '+selector)).filter(available).map(btn=>[btn,btn.dataset.link]);
+      if(!jobs.length)return;
+      const db=await openGallery();
+      try{
+        const row=await read(db,'tupianshuju');
+        if(!row?.shuju)return;
+        const meta=JSON.parse(row.shuju);
+        for(const [btn,link] of jobs){
+          if(signal.aborted||chat!==context()?.chatId)return;
+          if(!link||!available(btn))continue;
+          const entry=meta[crypto.MD5(link).toString()];
+          if(!Array.isArray(entry?.images)||!entry.images.length||entry.activeMode==='video')continue;
+          const item=[...entry.images].sort((a,b)=>a.date-b.date)[entry.index??0];
+          if(!item?.uuid||item.isVideo)continue;
+          const record=await read(db,item.uuid);
+          if(!record?.data?.byteLength||!available(btn)||btn.dataset.link!==link||context()?.chatId!==chat)continue;
+          let span=btn.nextElementSibling;
+          if(!span?.matches('.st-chatu8-image-span')){
+            span=make('span','');span.className='st-chatu8-image-span';span.dataset.requestId=btn.dataset.requestId;btn.after(span);
+          }
+          const img=make('img',''),box=make('div','');
+          box.className='st-chatu8-image-container nai-no-scene';
+          const format=String(item.format||'png').toLowerCase().replace('jpg','jpeg');
+          if(!['png','jpeg','webp','avif','gif'].includes(format))continue;
+          const url=w.URL.createObjectURL(new w.Blob([record.data],{type:'image/'+format}));
+          owned.set(img,url);
+          img.alt='智绘姬缓存图片';img.style.cssText='display:block;max-width:100%;height:auto;margin:8px auto';
+          img.onerror=()=>{if(owned.has(img))release(img,url);box.remove()};
+          box.append(img);span.append(box);img.src=url;
+        }
+      }finally{db.close()}
+    }
+    function schedule(delay=1200){
+      if(signal.aborted||timers.has(delay))return;
+      timers.set(delay,w.setTimeout(()=>{timers.delete(delay);recover().catch(()=>{})},delay));
+    }
+    const observer=new w.MutationObserver(records=>{
+      if(!owned.size&&!enabled())return;
+      for(const [img,url] of owned)if(!img.isConnected)release(img,url);
+      for(const r of records){
+        if(r.type==='attributes'&&r.target.matches(selector)&&!r.target.hasAttribute('data-loading')){schedule();schedule(4500);break}
+        if(r.type==='childList'&&Array.from(r.removedNodes).some(n=>n.matches?.('.st-chatu8-image-span'))){schedule();break}
+        if(r.type==='childList'&&(r.target.matches?.('.st-chatu8-image-span')&&r.target.children.length===0&&!Array.from(r.removedNodes).some(n=>n.matches?.('.nai-no-scene'))||Array.from(r.addedNodes).some(n=>n.matches?.(selector)||n.querySelector?.(selector)))){schedule();break}
+      }
+    });
+    observer.observe(doc.getElementById('chat')||doc.body,{subtree:true,childList:true,attributes:true,attributeFilter:['data-loading']});
+    const done=data=>{if(data?.success&&!data.isVideo){schedule();schedule(4500)}};
+    chatEvents?.on?.('generate-image-response',done);
+    schedule();
+    signal.addEventListener('abort',()=>{
+      observer.disconnect();chatEvents?.off?.('generate-image-response',done);
+      for(const t of timers.values())w.clearTimeout(t);
+      for(const [img,url] of owned){img.parentElement?.remove();release(img,url)}
+    });
+  }
+  if(available())watchImageSlots();
+
+  w[key]=cleanup;
+  function cleanup(){
+    if(w[key]!==cleanup)return;
+    if(chatEvent)chatEvents?.off?.(chatEvent,onChat);
+    controller.abort();dismiss();skin.remove();
+    observer.disconnect();doc.removeEventListener('click',click,true);doc.removeEventListener('touchstart',begin,true);doc.removeEventListener('touchend',end,true);css.remove();cancel();delete w[key];
+  }
+  window.addEventListener('pagehide',ev=>{if(!ev.persisted)cleanup()});
+  return {bindBall,renderOptions};
+})();
+
     setInterval(ce, 2e3), setTimeout(ce, 500), setTimeout(nlRefreshFloatingBall, 800), setTimeout(nlRefreshFloatingBall, 2200);
     setInterval(nlInstallPerGenerationRandomizer, 2e3), setTimeout(nlInstallPerGenerationRandomizer, 600);
     /* 启动时执行旧数据迁移 */
