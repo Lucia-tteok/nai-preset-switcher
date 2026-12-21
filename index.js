@@ -3,7 +3,7 @@
    弹窗内检查是否最新、显示更新内容、可选更新。不会自动检测。 */
 (function() {
     "use strict";
-    var LOCAL_VERSION = "1.7.2";
+    var LOCAL_VERSION = "1.7.1";
     var EXT_NAME = "/nai-preset-switcher"; // 扩展文件夹名，服务端会补全为 third-party/<name>
     var PANEL_ID = "nai-lib-panel-v2";
     var BAR_ID = "nai-update-bar";
@@ -4966,13 +4966,22 @@ const nlScenes=(() => {
     const range=pos?null:doc.caretRangeFromPoint?.(x,y);
     const hit=pos?.offsetNode||range?.startContainer;
     const offset=pos?.offset??range?.startOffset;
-    if(hit?.nodeType!==3||!root.contains(hit)||!event.target.contains(hit)||bar.contains(hit))return null;
-    // Caret APIs snap blank areas to the nearest character. Check its actual bounds.
+    if(hit?.nodeType!==3||!root.contains(hit)||bar.contains(hit))return null;
+    const finger=event.pointerType==='touch';
+    if(!event.target.contains(hit)&&(!finger||!event.target.closest('p,li,blockquote')?.contains(hit)))return null;
+    // A finger often lands in the leading between glyphs. Keep the hit area
+    // inside the text line, not the entire paragraph box or the message.
     const probe=doc.createRange();
+    const lineHeight=finger?parseFloat(w.getComputedStyle(hit.parentElement).lineHeight)||0:0;
+    const padX=finger?9:0;
     const onText=[offset,offset-1].some(i=>{
-      if(!hit.data[i]?.trim())return false;
+      if(!hit.data[i]||(!hit.data[i].trim()&&(!finger||!hit.data.trim())))return false;
       probe.setStart(hit,i);probe.setEnd(hit,i+1);
-      return Array.from(probe.getClientRects()).some(r=>x>=r.left&&x<r.right&&y>=r.top&&y<r.bottom);
+      return Array.from(probe.getClientRects()).some(r=>{
+        if(!r.width||!r.height)return false;
+        const padY=finger?Math.min(16,Math.max(3,(lineHeight-r.height)/2+1)):0;
+        return x>=r.left-padX&&x<r.right+padX&&y>=r.top-padY&&y<r.bottom+padY;
+      });
     });
     if(!onText)return null;
     return paragraphFromNode(root,hit);
@@ -5185,19 +5194,24 @@ const nlScenes=(() => {
     if(selected.has(item.node))selected.delete(item.node);
     else selected.set(item.node,{...item,x:event.clientX,y:event.clientY});
     refresh();
+    return true;
   }
   let touch=null,lastTap=null;
   function begin(e){
+    lastTap=null;
     touch=active && e.touches.length===1 && e.target.closest?.('#chat .mes_text') ? e.touches[0] : null;
   }
   function end(e){
     const a=touch,b=e.changedTouches[0];touch=null;
     if(!active||!a||!b||e.touches.length||a.identifier!==b.identifier||Math.hypot(b.clientX-a.clientX,b.clientY-a.clientY)>10||w.getSelection()?.toString())return;
-    lastTap={target:e.target,time:Date.now()};
-    pick({target:e.target,clientX:b.clientX,clientY:b.clientY,preventDefault:()=>e.preventDefault(),stopImmediatePropagation:()=>e.stopImmediatePropagation()});
+    const picked=pick({target:e.target,pointerType:'touch',clientX:a.clientX,clientY:a.clientY,preventDefault:()=>e.preventDefault(),stopImmediatePropagation:()=>e.stopImmediatePropagation()});
+    if(picked)lastTap={x:b.clientX,y:b.clientY,time:Date.now()};
   }
   function click(e){
-    if(lastTap?.target===e.target&&Date.now()-lastTap.time<550)return;
+    if(lastTap&&Date.now()-lastTap.time<450&&Math.hypot(e.clientX-lastTap.x,e.clientY-lastTap.y)<16&&
+       (e.pointerType==='touch'||e.sourceCapabilities?.firesTouchEvents||e.isTrusted&&!e.pointerType)){
+      lastTap=null;e.preventDefault();e.stopImmediatePropagation();return;
+    }
     if(!w.getSelection()?.toString())pick(e);
   }
   doc.addEventListener('touchstart',begin,{capture:true,passive:true});
