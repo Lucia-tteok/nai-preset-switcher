@@ -4986,13 +4986,45 @@ const nlScenes=(() => {
     return found?{node:first,last,anchor:node?.nodeName==='BR'&&node.parentElement===block?node:block,text:line.trim()}:null;
   }
   const menu=()=>doc.querySelector('.st-chatu8-click-trigger-bubble');
-  // Scope the protection to this LLM job, floor and swipe. Never lock during the API wait.
-  function protectExisting(root,demand){
+  // 智绘姬 also splits multiple regex: entries inside a single image block.
+  function limitSceneReply(raw,targets){
+    if(typeof raw!=='string'||!targets.length)return raw;
+    const think='(?:think(?:ing)?|motion_trajectory|video_asset_think|Tag_think|pipeline_trace|latent_analysis)';
+    const clean=raw.replace(new RegExp('<'+think+'\\b[^>]*>[\\s\\S]*?</'+think+'>','gi'),'')
+      .replace(new RegExp('^[\\s\\S]*?</'+think+'>','i'),'')
+      .replace(/<!--[\s\S]*?-->/g,'').replace(/^[\s\S]*?<content>\s*/i,'').replace(/<\/?hidden\b[^>]*>/gi,'');
+    const blocks=Array.from(clean.matchAll(/<images>([\s\S]*?)<[/\\]images>/gi),m=>m[1]);
+    const compact=s=>s.replace(/[\s\p{P}]/gu,'').toLowerCase();
+    const entries=[];
+    for(const body of blocks.length&&clean.match(/<images>/gi)?.length===blocks.length?blocks:[clean]){
+      for(const part of body.split(/<[/\\]?image>/i)){
+        const marks=[...part.matchAll(/regex\s*:|<regex>/gi)];
+        marks.forEach((m,i)=>{
+          const text=part.slice(i?m.index:0,marks[i+1]?.index).trim();
+          const anchor=text.match(/<regex>([\s\S]*?)<\/regex>/i)?.[1]||text.match(/regex\s*:\s*([^<\r\n]+)/i)?.[1]||'';
+          entries.push({text,anchor:compact(anchor)});
+        });
+      }
+    }
+    if(entries.length<=targets.length)return raw;
+    const st=config(),begin=st.startTag||'image###',echo=String(st.tagthinkEcho)==='true';
+    const pool=entries.filter(e=>e.anchor&&(e.text.includes(begin)||/<prompts>/i.test(e.text)||echo));
+    // Reserve exact locations first so a fallback cannot steal a later scene.
+    const chosen=targets.map(target=>{
+      const key=compact(target);
+      const index=pool.findIndex(e=>key.includes(e.anchor)||key&&e.anchor.includes(key));
+      return index<0?null:pool.splice(index,1)[0];
+    });
+    const kept=chosen.map(e=>e||pool.shift()).filter(Boolean);
+    return '<images>\n'+kept.map(e=>'<image>\n'+e.text+'\n</image>').join('\n')+'\n</images>';
+  }
+
+  // Scope the response filter and temporary locks to this request, floor and swipe.
+  function protectExisting(root,marker,targets){
     const ctx=context(),events=ctx?.eventSource,chatId=ctx?.chatId;
     const floor=Number(root.closest('.mes[mesid]')?.getAttribute('mesid'));
     const msg=ctx?.chat?.[floor],swipe=msg?.swipe_id??0;
-    if(opts().preserve===false||!msg||!events?.on||!chatId)return ()=>{};
-    if(!msg.mes?.includes('<image>')&&!msg.extra?.images?.[swipe]?.length)return ()=>{};
+    if(!msg||!events?.on||chatId==null)return ()=>{};
     const req='ch-llm-image-gen-request',res='ch-llm-image-gen-response';
     const ids=new Set(),render=ctx.eventTypes?.[msg.is_user?'USER_MESSAGE_RENDERED':'CHARACTER_MESSAGE_RENDERED'];
     const same=()=>context()?.chatId===chatId&&context()?.chat?.[floor]===msg&&(msg.swipe_id??0)===swipe;
@@ -5017,11 +5049,23 @@ const nlScenes=(() => {
       if(!same())return dispose();
       if(!data?.id||!Array.isArray(data.prompt))return;
       const text=data.prompt.flatMap(m=>Array.isArray(m.content)?m.content.map(part=>part.text||''):[m.content]).join('\n');
-      if(text.includes('本次按下列')&&text.includes(demand.slice(-Math.min(80,demand.length))))ids.add(data.id);
+      if(text.includes(marker)){
+        ids.add(data.id);
+        w.clearTimeout(expire);
+        expire=w.setTimeout(dispose,660000);
+      }
+    }
+    // A failed parse can immediately start another request with the same prompt.
+    function awaitRetry(){
+      w.clearTimeout(expire);
+      expire=w.setTimeout(dispose,5000);
     }
     function response(data){
       if(!ids.delete(data?.id))return;
-      if(!same()||!data.success||data.testMode)return dispose();
+      if(!data.success||data.testMode)return dispose();
+      data.result=limitSceneReply(data.result,targets);
+      if(!same())return dispose();
+      if(opts().preserve===false)return awaitRetry();
       if(undo)return;
       original=msg.mes||'';
       oldList=msg.extra?.images?.[swipe];
@@ -5037,7 +5081,7 @@ const nlScenes=(() => {
           const tag=body.slice(start+begin.length,stop).trim();
           if(tag&&!existing.includes(tag))added.add(tag);
         }
-        if(!added.size)return dispose();
+        if(!added.size)return awaitRetry();
         const extra=msg.extra??={},previous=extra.lockedTags;
         const locks=extra.lockedTags=[...existing,...added];
         undo=()=>{
@@ -5047,9 +5091,9 @@ const nlScenes=(() => {
           else delete extra.lockedTags;
         };
       }else{
-        if(!Array.isArray(oldList))return dispose();
+        if(!Array.isArray(oldList))return awaitRetry();
         const changes=oldList.filter(img=>img?.tag&&!img.locked).map(img=>[img,img.locked]);
-        if(!changes.length)return dispose();
+        if(!changes.length)return awaitRetry();
         for(const [img] of changes)img.locked=true;
         undo=()=>{for(const [img,old] of changes)if(img.locked===true){
           if(old===undefined)delete img.locked;else img.locked=old;
@@ -5095,7 +5139,9 @@ const nlScenes=(() => {
     const button=Array.from(menu()?.querySelectorAll('button')||[]).find(b=>b.textContent.trim()==='图片生成');
     if(!button)return notify('请开启智绘姬的点击触发，等待 3 秒再选段');
     // 智绘姬 3.2.6 在首次 await 之前读取本次需求。
-    const discard=protectExisting(root,text);
+    const marker='【选段任务 '+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,9)+'】';
+    const discard=protectExisting(root,marker,groups.map(g=>g[g.length-1].text));
+    text+='\n\n'+marker+' 仅按上述分组输出，共 '+groups.length+' 张，每组只写一条定位，不输出任务编号。';
     try{temp('defaultImageDemand',()=>temp('imageGenDemandEnabled',()=>button.click(),false),text)}
     catch(error){discard();throw error}
     try{trail.submit(root,groups)}catch{notify("段落记录未能保存")}
