@@ -3,7 +3,7 @@
    弹窗内检查是否最新、显示更新内容、可选更新。不会自动检测。 */
 (function() {
     "use strict";
-    var LOCAL_VERSION = "1.7.0";
+    var LOCAL_VERSION = "1.7.1";
     var EXT_NAME = "/nai-preset-switcher"; // 扩展文件夹名，服务端会补全为 third-party/<name>
     var PANEL_ID = "nai-lib-panel-v2";
     var BAR_ID = "nai-update-bar";
@@ -4507,7 +4507,7 @@ const nlScenes=(() => {
   body.append(list,roles,traits);
   const toggle=button(make('button','详情 ▴'));
   let expanded=false;
-  toggle.onclick=()=>{expanded=!expanded;place()};
+  toggle.onclick=()=>{expanded=!expanded;if(expanded)renderDetails();place()};
   tools.insertBefore(toggle,checkGroup);
   bar.append(body,tools);
   const marked=new Set();
@@ -4517,7 +4517,7 @@ const nlScenes=(() => {
     w.CSS?.highlights?.delete('nai-scene-picked');
   }
   function paint(){
-    clearMarks();
+    const next=new Set();
     const ranges=[];
     for(const item of selected.values()){
       if(item.node.nodeType===3&&w.Highlight&&w.CSS?.highlights){
@@ -4525,10 +4525,13 @@ const nlScenes=(() => {
         range.setStart(item.node,0);range.setEndAfter(item.last||item.node);ranges.push(range);
       }else{
         const el=item.node.nodeType===3?item.node.parentElement:item.node;
-        if(el){marked.add(el);el.classList.add('nai-scene-mark')}
+        if(el){next.add(el);if(!el.classList.contains('nai-scene-mark'))el.classList.add('nai-scene-mark')}
       }
     }
+    for(const el of marked)if(!next.has(el))el.classList.remove('nai-scene-mark');
+    marked.clear();for(const el of next)marked.add(el);
     if(ranges.length)w.CSS.highlights.set('nai-scene-picked',new w.Highlight(...ranges));
+    else w.CSS?.highlights?.delete('nai-scene-picked');
   }
   const force=(el,styles)=>{for(const [name,value] of Object.entries(styles))el.style.setProperty(name,value,'important')};
   bar.className='nai-no-scene';
@@ -4554,10 +4557,14 @@ const nlScenes=(() => {
   force(body,{'min-height':'0',overflow:'auto','overscroll-behavior':'contain',flex:'1 1 auto'});
   force(tools,{display:'grid',flex:'none',gap:'3px','grid-template-columns':'minmax(0,1fr) minmax(0,1.45fr) minmax(0,1.4fr)','padding-top':'7px',position:'static',visibility:'visible',opacity:'1'});
   for(const b of [stop,checkGroup,go])force(b,{display:'block',position:'static',visibility:'visible','min-width':'0',width:'100%',height:'auto','white-space':'normal','line-height':'1.3','padding-inline':'2px'});
+  let lastLayout='';
   function place(){
     if(!active||!bar.isConnected)return;
     const h=w.visualViewport?.height||w.innerHeight;
     const folded=!expanded;
+    const layout=[expanded,selected.size,groups.length,editing,h].join('/');
+    if(layout===lastLayout)return;
+    lastLayout=layout;
     force(body,{display:folded?'none':'block'});
     force(toggle,{display:'block','white-space':'nowrap',padding:'0','min-width':'0'});
     toggle.textContent=expanded?'收起':selected.size?selected.size+' 段':'详情';
@@ -4591,13 +4598,13 @@ const nlScenes=(() => {
     const opts={signal:controller.signal,passive:true};
     w.addEventListener('resize',place,opts);
     w.visualViewport?.addEventListener('resize',place,opts);
-    w.visualViewport?.addEventListener('scroll',place,opts);
-    const resize=w.ResizeObserver && new w.ResizeObserver(place);
-    resize?.observe(bar);
-    controller.signal.addEventListener('abort',()=>resize?.disconnect());
+    doc.addEventListener('scrollend',()=>{
+      if(active&&!busy&&rootRef){mount();if(rootRef?.isConnected)paint()}
+    },{...opts,capture:true});
   }
   function ordered(){return [...selected.values()].sort((a,b)=>a.node.compareDocumentPosition(b.node)&4?-1:1)}
-  function reset(){selected.clear();groups.length=0;editing=-1;rootRef=null}
+  let selectionRef=null,waitingForText=false;
+  function reset(){selected.clear();groups.length=0;editing=-1;rootRef=null;selectionRef=null;waitingForText=false}
   const normalizeName=value=>String(value||'').replace(/\s+/g,'').toLowerCase();
   const roleRules=new WeakMap();
   function matchRoles(){
@@ -4608,8 +4615,7 @@ const nlScenes=(() => {
       check.checked=rule.names.some(name=>lines.some(line=>line.includes(name)));
     }
   }
-  function refresh(){
-    if(opts().roles!==false)matchRoles();
+  function renderDetails(){
     list.replaceChildren();
     list.style.maxHeight='17dvh';
     ordered().forEach(({node,text},i)=>{
@@ -4628,11 +4634,16 @@ const nlScenes=(() => {
       box.append(edit,del);list.append(box);
     });
     list.scrollTop=0;body.scrollTop=0;
+  }
+  function refresh(){
+    if(opts().roles!==false)matchRoles();
+    if(expanded)renderDetails();
     checkGroup.disabled=!selected.size;
     checkGroup.textContent=editing<0?'✓ 合为一张':'✓ 保存修改';
     go.disabled=!groups.length||!!selected.size||editing>=0;
     for(const b of [go,checkGroup])b.style.opacity=b.disabled?'.45':'1';
-    if(!selected.size&&!groups.length)rootRef=null;paint();if(active)showPicker();
+    if(!selected.size&&!groups.length){rootRef=null;selectionRef=null}
+    paint();if(active)showPicker();
   }
   checkGroup.onclick=()=>{
     if(!selected.size)return;
@@ -4882,12 +4893,59 @@ const nlScenes=(() => {
       notify('轻点正文选段，再点 ✓ 合为一张。点悬浮球或按 Esc 退出');
     }catch(err){cancel();w.alert('段落配图打开失败 · '+err.message)}
   }
-  function mount(){
-    if(!active||busy)return;
-    if(rootRef&&!rootRef.isConnected){cancel();return}
-    if(!bar.isConnected)showPicker();
+  // Chat renderers can recycle the message body or just replace its paragraphs.
+  // Only restore exact, unambiguous selections within the same reply.
+  function restoreNodes(root,items){
+    const missing=items.filter(it=>!root.contains(it.node)||(it.last&&!root.contains(it.last)));
+    if(!missing.length)return true;
+    const key=text=>text.replace(/\s+/g,' ').trim();
+    const wanted=new Set(missing.map(it=>key(it.text)));
+    const matches=new Map(),seen=new Set();
+    const walk=doc.createTreeWalker(root,4);
+    let node;
+    while((node=walk.nextNode())){
+      if(!node.data.trim()||node.parentElement.closest('#nai-scene-picker,button,script,style,[hidden],.nai-no-scene,.st-chatu8-image-container'))continue;
+      const part=paragraphFromNode(root,node);
+      if(part?.last&&root.contains(part.last))walk.currentNode=part.last;
+      if(!part||seen.has(part.node))continue;
+      seen.add(part.node);
+      const text=key(part.text);
+      if(wanted.has(text))matches.set(text,matches.has(text)?null:part);
+    }
+    const parts=missing.map(it=>matches.get(key(it.text)));
+    if(parts.some(p=>!p)||new Set(parts).size!==missing.length)return false;
+    const pending=[...selected.values()];
+    missing.forEach((it,i)=>Object.assign(it,{last:null,anchor:null},parts[i]));
+    selected.clear();for(const it of pending)selected.set(it.node,it);
+    return true;
   }
-  const observer=new w.MutationObserver(mount);
+  function mount(){
+    if(!active||busy||!rootRef||!selectionRef)return;
+    const {floor,msg,swipe}=selectionRef;
+    const ctx=context();
+    if(ctx?.chatId!==chatRef||ctx?.chat?.[floor]!==msg||(msg?.swipe_id??0)!==swipe){cancel();return}
+    const root=doc.querySelector('#chat .mes[mesid="'+floor+'"] .mes_text');
+    if(!root)return;
+    const items=[...new Set([...groups.flat(),...selected.values()])];
+    const stale=root!==rootRef||items.some(it=>!root.contains(it.node)||(it.last&&!root.contains(it.last)));
+    if(stale){
+      waitingForText=true;
+      if(!root.textContent.trim())return;
+      if(!restoreNodes(root,items))return;
+      rootRef=root;
+      root.querySelectorAll('#nai-scene-picker').forEach(el=>{if(el!==bar)el.remove()});
+      if(expanded)renderDetails();
+      paint();
+    }
+    waitingForText=false;
+    if(stale||!bar.isConnected)showPicker();
+  }
+  let restoreFrame=0;
+  const observer=new w.MutationObserver(records=>{
+    if(!active||busy||!rootRef||restoreFrame)return;
+    if(rootRef.isConnected&&bar.isConnected&&!records.some(r=>(waitingForText||r.removedNodes.length)&&rootRef.contains(r.target)&&!bar.contains(r.target)))return;
+    restoreFrame=w.requestAnimationFrame(()=>{restoreFrame=0;mount()});
+  });
 
   function paragraph(event,root){
     const x=event.clientX,y=event.clientY;
@@ -5052,10 +5110,17 @@ const nlScenes=(() => {
     if(!active||busy||bar.contains(event.target)||!event.target.closest||event.target.closest('button,a,input,select,textarea,summary,pre,code,img,video,.st-chatu8-image-container,[data-st-chatu8],[contenteditable=true]'))return;
     const root=event.target.closest('#chat .mes[mesid] .mes_text');
     if(!root)return;
+    if(rootRef)mount();
+    if(!active)return;
+    if(waitingForText&&root.closest('.mes[mesid]')?.getAttribute('mesid')===String(selectionRef?.floor))return notify('原选段已变化或存在重复，请退出后重新选段');
     const item=paragraph(event,root);
     if(!item?.text)return;
     event.preventDefault();event.stopImmediatePropagation();
     if(rootRef && rootRef!==root)return notify('智绘姬每次定位一楼，请先提交当前楼的选段');
+    if(!rootRef){
+      const floor=Number(root.closest('.mes[mesid]').getAttribute('mesid')),msg=context()?.chat?.[floor];
+      selectionRef={floor,msg,swipe:msg?.swipe_id??0};
+    }
     expanded=false;rootRef=root;
     if(selected.has(item.node))selected.delete(item.node);
     else selected.set(item.node,{...item,x:event.clientX,y:event.clientY});
@@ -5153,6 +5218,7 @@ const nlScenes=(() => {
       if(!owned.size&&!enabled())return;
       for(const [img,url] of owned)if(!img.isConnected)release(img,url);
       for(const r of records){
+        if(bar.contains(r.target))continue;
         if(r.type==='attributes'&&r.target.matches(selector)&&!r.target.hasAttribute('data-loading')){schedule();schedule(4500);break}
         if(r.type==='childList'&&Array.from(r.removedNodes).some(n=>n.matches?.('.st-chatu8-image-span'))){schedule();break}
         if(r.type==='childList'&&(r.target.matches?.('.st-chatu8-image-span')&&r.target.children.length===0&&!Array.from(r.removedNodes).some(n=>n.matches?.('.nai-no-scene'))||Array.from(r.addedNodes).some(n=>n.matches?.(selector)||n.querySelector?.(selector)))){schedule();break}
@@ -5491,8 +5557,10 @@ const nlScenes=(() => {
       }
       const observer=new w.MutationObserver(changes=>{
         for(const c of changes){
+          if(bar.contains(c.target))continue;
           if(c.type==='attributes'){if(c.target.matches(sel))attach(c.target);continue}
           for(const n of c.addedNodes)if(n.nodeType===1){
+            if(n===bar)continue;
             if(n.matches(sel))attach(n);n.querySelectorAll(sel).forEach(attach);
           }
         }
