@@ -3,7 +3,7 @@
    弹窗内检查是否最新、显示更新内容、可选更新。不会自动检测。 */
 (function() {
     "use strict";
-    var LOCAL_VERSION = "1.7.1";
+    var LOCAL_VERSION = "1.7.2";
     var EXT_NAME = "/nai-preset-switcher"; // 扩展文件夹名，服务端会补全为 third-party/<name>
     var PANEL_ID = "nai-lib-panel-v2";
     var BAR_ID = "nai-update-bar";
@@ -420,7 +420,7 @@
 
     setInterval(function() {
         try {
-            ensureBar();
+            if (!D().hidden) ensureBar();
         } catch (e) {}
     }, 1000);
 })();
@@ -2994,13 +2994,22 @@
             E("复制失败", "error")
         }
     }
+    const nlSearchCache = new WeakMap();
     function nlSearchEntries(entries, query) {
         if (!query) return entries;
         const names = [], prompts = [];
         for (const item of entries) {
-            if ((item.name || "").toLowerCase().includes(query)) names.push(item);
-            else if ((item.positive || "").toLowerCase().includes(query) ||
-                     (item.negative || "").toLowerCase().includes(query)) prompts.push(item);
+            if ((item.name || "").toLowerCase().includes(query)) {
+                names.push(item);
+                continue;
+            }
+            let cached = nlSearchCache.get(item);
+            if (!cached || cached.positive !== item.positive || cached.negative !== item.negative) {
+                cached = { positive: item.positive, negative: item.negative,
+                    pos: (item.positive || "").toLowerCase(), neg: (item.negative || "").toLowerCase() };
+                nlSearchCache.set(item, cached);
+            }
+            if (cached.pos.includes(query) || cached.neg.includes(query)) prompts.push(item);
         }
         return names.concat(prompts);
     }
@@ -4451,7 +4460,9 @@ EX && EX.remove();
 
     function ce() {
         try {
-            oeBindNativeVibeGroupSelects(), oePollNativeVibeStrengths();
+            oePollNativeVibeStrengths();
+            if (s.hidden) return;
+            oeBindNativeVibeGroupSelects();
             if (s.getElementById(n)) return;
             var t = s.getElementById("extensionsMenu");
             if (!t) return;
@@ -4509,7 +4520,7 @@ const nlScenes=(() => {
   let expanded=false;
   toggle.onclick=()=>{expanded=!expanded;if(expanded)renderDetails();place()};
   tools.insertBefore(toggle,checkGroup);
-  bar.append(body,tools);
+  bar.append(tools);
   const marked=new Set();
   function clearMarks(){
     for(const el of marked)el.classList.remove('nai-scene-mark');
@@ -4555,29 +4566,29 @@ const nlScenes=(() => {
   force(bar,{position:'static',inset:'auto',transform:'none',translate:'none',margin:'9px 0',padding:'0',width:'100%','max-width':'600px','max-height':'none',height:'auto',overflow:'visible','flex-direction':'column','box-shadow':'none','backdrop-filter':'none',background:'transparent',border:'0','border-radius':'0'});
   force(body,{background:'var(--surface)',padding:'9px','border-radius':'14px'});
   force(body,{'min-height':'0',overflow:'auto','overscroll-behavior':'contain',flex:'1 1 auto'});
-  force(tools,{display:'grid',flex:'none',gap:'3px','grid-template-columns':'minmax(0,1fr) minmax(0,1.45fr) minmax(0,1.4fr)','padding-top':'7px',position:'static',visibility:'visible',opacity:'1'});
+  force(tools,{display:'grid',flex:'none',gap:'3px','grid-template-columns':'36px 1fr 1.38fr 1.22fr','padding-top':'4px',position:'static',visibility:'visible',opacity:'1'});
   for(const b of [stop,checkGroup,go])force(b,{display:'block',position:'static',visibility:'visible','min-width':'0',width:'100%',height:'auto','white-space':'normal','line-height':'1.3','padding-inline':'2px'});
-  let lastLayout='';
+  const count=doc.createTextNode('详情'),arrow=make('span','');
+  arrow.setAttribute('aria-hidden','true');
+  arrow.style.cssText='display:inline-block;margin-left:6px;vertical-align:middle;width:0;height:0;border-left:4px solid transparent;border-right:4px solid transparent;border-top:6px solid currentColor';
+  toggle.replaceChildren(count,arrow);
+  toggle.title='查看选段、分组和角色设置';
+  force(toggle,{display:'block','white-space':'nowrap',padding:'0','min-width':'0'});
+  function caption(el,text){if(el.textContent!==text)el.textContent=text}
   function place(){
     if(!active||!bar.isConnected)return;
-    const h=w.visualViewport?.height||w.innerHeight;
-    const folded=!expanded;
-    const layout=[expanded,selected.size,groups.length,editing,h].join('/');
-    if(layout===lastLayout)return;
-    lastLayout=layout;
-    force(body,{display:folded?'none':'block'});
-    force(toggle,{display:'block','white-space':'nowrap',padding:'0','min-width':'0'});
-    toggle.textContent=expanded?'收起':selected.size?selected.size+' 段':'详情';
-    const arrow=make('span','');
-    arrow.setAttribute('aria-hidden','true');
-    arrow.style.cssText='display:inline-block;margin-left:6px;vertical-align:middle;width:0;height:0;border-left:4px solid transparent;border-right:4px solid transparent;border-top:6px solid currentColor;transform:rotate('+(expanded?180:0)+'deg)';
-    toggle.append(arrow);
+    if(expanded){
+      const h=w.visualViewport?.height||w.innerHeight;
+      force(body,{'max-height':Math.max(100,h*.36)+'px'});
+      if(!body.parentNode)bar.prepend(body);
+    }else if(body.parentNode)body.remove();
+    caption(count,expanded?'收起':selected.size?selected.size+' 段':'详情');
+    arrow.style.transform=expanded?'rotate(180deg)':'none';
     toggle.setAttribute('aria-expanded',String(expanded));
-    toggle.title='查看选段、分组和角色设置';
-    force(tools,{'grid-template-columns':'36px 1fr 1.38fr 1.22fr','padding-top':'4px'});
-    stop.textContent=editing<0?'×':'↶';stop.title=editing<0?'退出选段':'撤销修改';stop.setAttribute('aria-label',stop.title);
-    go.textContent=groups.length?'生成'+groups.length+'张':'生成';
-    force(body,{'max-height':Math.max(100,h*.36)+'px'});
+    caption(stop,editing<0?'×':'↶');
+    stop.title=editing<0?'退出选段':'撤销修改';
+    stop.setAttribute('aria-label',stop.title);
+    caption(go,groups.length?'生成'+groups.length+'张':'生成');
   }
   function showPicker(){
     if(!css.isConnected)doc.head.append(css);
@@ -4616,6 +4627,7 @@ const nlScenes=(() => {
     }
   }
   function renderDetails(){
+    if(opts().roles!==false)matchRoles();
     list.replaceChildren();
     list.style.maxHeight='17dvh';
     ordered().forEach(({node,text},i)=>{
@@ -4636,10 +4648,9 @@ const nlScenes=(() => {
     list.scrollTop=0;body.scrollTop=0;
   }
   function refresh(){
-    if(opts().roles!==false)matchRoles();
     if(expanded)renderDetails();
     checkGroup.disabled=!selected.size;
-    checkGroup.textContent=editing<0?'✓ 合为一张':'✓ 保存修改';
+    caption(checkGroup,editing<0?'✓ 合为一张':'✓ 保存修改');
     go.disabled=!groups.length||!!selected.size||editing>=0;
     for(const b of [go,checkGroup])b.style.opacity=b.disabled?'.45':'1';
     if(!selected.size&&!groups.length){rootRef=null;selectionRef=null}
@@ -4698,6 +4709,7 @@ const nlScenes=(() => {
     bar.remove();clearMarks();
     const currentText=root?.textContent?.replace(/\s/g,'')||'';
     if(chatRef!==context()?.chatId||!root?.isConnected||items.some(x=>!root.contains(x.node)||!currentText.includes(x.text.replace(/\s/g,'')))){cancel();return notify('聊天内容已变化，请重新选段')}
+    if(opts().roles!==false)matchRoles();
     const names=Array.from(roles.querySelectorAll('input:checked'),x=>x.value+(x.dataset.appearance?'（'+x.dataset.appearance+'）':''));
     const demand=[
       opts().continuity===false?'':'根据所选场景之前的正文延续每个人最近明确的穿搭和配饰，换装或摘下后按新的状态描绘，不要把后续造型提前。',
@@ -4924,7 +4936,8 @@ const nlScenes=(() => {
     const {floor,msg,swipe}=selectionRef;
     const ctx=context();
     if(ctx?.chatId!==chatRef||ctx?.chat?.[floor]!==msg||(msg?.swipe_id??0)!==swipe){cancel();return}
-    const root=doc.querySelector('#chat .mes[mesid="'+floor+'"] .mes_text');
+    const root=rootRef.isConnected&&rootRef.closest('.mes')?.getAttribute('mesid')===String(floor)
+      ?rootRef:doc.querySelector('#chat .mes[mesid="'+floor+'"] .mes_text');
     if(!root)return;
     const items=[...new Set([...groups.flat(),...selected.values()])];
     const stale=root!==rootRef||items.some(it=>!root.contains(it.node)||(it.last&&!root.contains(it.last)));
@@ -4970,20 +4983,20 @@ const nlScenes=(() => {
     const block=el&&root.contains(el)?el:root;
     if(block!==root&&!block.querySelector(blocks+',br'))return {node:block,text:(block.innerText||block.textContent).trim()};
     const walk=doc.createTreeWalker(block,5,{acceptNode:n=>bar.contains(n)?2:1});
-    let line='',found=false,node,first,last;
-    while((node=walk.nextNode())){
-      if(node.nodeType===1&&node.matches(blocks+',br')){
-        if(found)break;
-        line='';first=last=null;continue;
-      }
-      if(node.nodeType===3){
-        if(node.parentElement.closest('button,script,style,[hidden],.nai-no-scene'))continue;
-        if(node.parentElement.closest(blocks)!==block)continue;
-        last=node;first ||= node;if(node===hit)found=true;
-        line+=node.nodeValue;
-      }
+    // Start at the tapped text. Stop at the adjacent line boundaries in both directions.
+    const boundary=n=>n.nodeType===1?n.matches(blocks+',br'):n.parentElement.closest(blocks)!==block;
+    const readable=n=>n.nodeType===3&&!n.parentElement.closest('button,script,style,[hidden],.nai-no-scene');
+    if(!readable(hit))return null;
+    let first=hit,last=hit,node,line=hit.data;
+    walk.currentNode=hit;
+    while((node=walk.previousNode())&&!boundary(node)){
+      if(readable(node)){first=node;line=node.data+line}
     }
-    return found?{node:first,last,anchor:node?.nodeName==='BR'&&node.parentElement===block?node:block,text:line.trim()}:null;
+    walk.currentNode=hit;
+    while((node=walk.nextNode())&&!boundary(node)){
+      if(readable(node)){last=node;line+=node.data}
+    }
+    return {node:first,last,anchor:node?.nodeName==='BR'&&node.parentElement===block?node:block,text:line.trim()};
   }
   const menu=()=>doc.querySelector('.st-chatu8-click-trigger-bubble');
   // 智绘姬 also splits multiple regex: entries inside a single image block.
@@ -5133,7 +5146,8 @@ const nlScenes=(() => {
         Object.defineProperties(ev,{touches:{value:type==='touchstart'?[point]:[]},changedTouches:{value:[point]},targetTouches:{value:type==='touchstart'?[point]:[]}});
         trigger(ev);
       }
-      if(!menu())await new Promise(done=>setTimeout(done,45));
+      // Mobile requires three distinct tap timestamps. Allow extra time only if the menu is late.
+      if(!menu())await new Promise(done=>w.setTimeout(done,i<2?12:45));
     }
     if(!stillHere())return;
     const button=Array.from(menu()?.querySelectorAll('button')||[]).find(b=>b.textContent.trim()==='图片生成');
@@ -5418,18 +5432,27 @@ const nlScenes=(() => {
       const matched=entries.filter(e=>e.positive===style.positive&&(e.negative||'')===(style.negative||''));
       return matched.length===1?String(matched[0].id):'';
     }
+    // Only live rows have a time index. Skip thumbnail payloads when reading scenes.
+    const isStarId=id=>typeof id==='string'&&id.startsWith('star:prompt:');
+    function readScenes(s,visit,newestFirst=false){
+      const keys=s.index('time').getAllKeys();
+      keys.onsuccess=()=>{
+        if(newestFirst)keys.result.reverse();
+        for(const id of keys.result){
+          if(isStarId(id))continue;
+          const q=s.get(id);
+          q.onsuccess=()=>{if(q.result?.lines&&!q.result.star)visit(q.result)};
+        }
+      };
+      return keys;
+    }
     function prune(s){
       const seen=new Set();
-      s.index('time').openCursor(null,'prev').onsuccess=e=>{
-        const cursor=e.target.result;if(!cursor)return;
-        const r=cursor.value;
-        if(!r.star&&r.lines){
-          const k=keyFor(r);
-          if(seen.has(k)||seen.size>=100)cursor.delete();
-          else seen.add(k);
-        }
-        cursor.continue();
-      };
+      readScenes(s,r=>{
+        const k=keyFor(r);
+        if(seen.has(k)||seen.size>=100)s.delete(r.id);
+        else seen.add(k);
+      },true);
     }
     async function save(rows){
       await migrate();
@@ -5543,13 +5566,16 @@ const nlScenes=(() => {
       return 'star:prompt:'+(a>>>0).toString(16)+'-'+(b>>>0).toString(16);
     }
     function mark(b,on){
+      if(b.getAttribute('aria-pressed')===String(on))return;
       b.textContent=on?'★':'☆';b.setAttribute('aria-pressed',String(on));
       b.title=on?'取消收藏提示词':'收藏这张图的提示词';b.setAttribute('aria-label',b.title);
     }
-    async function syncStars(){
-      const ids=await store(s=>s.getAll(w.IDBKeyRange.bound('star:prompt:','star:prompt:\uffff')),false);
-      stars.clear();ids.forEach(r=>{if(!r.deleted)stars.add(r.id)});
+    function applyStars(ids){
+      stars.clear();for(const id of ids)if(isStarId(id))stars.add(id);
       for(const [b,id] of icons)if(b.isConnected)mark(b,stars.has(id));else icons.delete(b);
+    }
+    async function syncStars(){
+      applyStars(await store(s=>s.index('time').getAllKeys(),false));
     }
     async function toggleStar(row,b){
       if(!row.prompt?.positive)return notify('这张图没有可读取的提示词');
@@ -5602,15 +5628,17 @@ const nlScenes=(() => {
         };
       }
       const observer=new w.MutationObserver(changes=>{
+        let removed=false;
         for(const c of changes){
           if(bar.contains(c.target))continue;
           if(c.type==='attributes'){if(c.target.matches(sel))attach(c.target);continue}
+          if(!removed)removed=Array.from(c.removedNodes).some(n=>n.nodeType===1&&n!==bar);
           for(const n of c.addedNodes)if(n.nodeType===1){
             if(n===bar)continue;
             if(n.matches(sel))attach(n);n.querySelectorAll(sel).forEach(attach);
           }
         }
-        for(const b of mounted)if(!b.isConnected){mounted.delete(b);icons.delete(b)}
+        if(removed)for(const b of mounted)if(!b.isConnected){mounted.delete(b);icons.delete(b)}
       });
       const root=doc.querySelector('#chat')||doc.body;
       observer.observe(root,{subtree:true,childList:true,attributes:true,attributeFilter:['src','data-full-src']});
@@ -5654,21 +5682,43 @@ const nlScenes=(() => {
     }
 
     function indexChat(){
-      const ctx=context();
-      return (ctx?.chat||[]).map((m,i)=>({floor:i,stamp:m?.send_date,swipe:m?.swipe_id??0,
-        text:compact(String(m?.mes||'').replace(/<image>[\s\S]*?<\/image>/gi,'').replace(/<[^>]+>|[*_~\x60]/g,''))}));
+      const chat=context()?.chat||[],texts=new Map();
+      let byStamp;
+      function candidates(stamp){
+        if(!byStamp){
+          byStamp=new Map();
+          chat.forEach((m,i)=>{
+            if(!m?.send_date)return;
+            if(!byStamp.has(m.send_date))byStamp.set(m.send_date,[]);
+            byStamp.get(m.send_date).push(i);
+          });
+        }
+        return byStamp.get(stamp)||[];
+      }
+      function text(i){
+        if(!texts.has(i))texts.set(i,compact(String(chat[i]?.mes||'').replace(/<image>[\s\S]*?<\/image>/gi,'').replace(/<[^>]+>|[*_~\x60]/g,'')));
+        return texts.get(i);
+      }
+      return {chat,candidates,text};
     }
     function resolveFloor(row,index){
       if(!here(row))return -1;
       const lines=row.lines.map(l=>compact(l.replace(/[*_~\x60]/g,'')));
-      const found=index.filter(m=>m.swipe===row.swipe&&(!row.stamp||m.stamp===row.stamp)&&lines.every(l=>l&&m.text.includes(l)));
-      if(found.length===1)return found[0].floor;
-      if(found.length>1)return -1;
-      const possible=row.stamp?index.filter(m=>m.stamp===row.stamp):[index[row.floor]];
-      const one=possible[0];
-      if(possible.length!==1||!one||one.swipe!==row.swipe)return -1;
-      const root=doc.querySelector('#chat .mes[mesid="'+one.floor+'"] .mes_text');
-      return root&&lines.every(l=>compact(root.textContent).includes(l))?one.floor:-1;
+      const {chat,candidates,text}=index;
+      const possible=row.stamp?candidates(row.stamp):[row.floor];
+      const sameSwipe=i=>chat[i]&&(chat[i].swipe_id??0)===row.swipe;
+      let match=-1;
+      for(const i of row.stamp?possible:chat.keys()){
+        if(!sameSwipe(i)||!lines.every(l=>l&&text(i).includes(l)))continue;
+        if(match!==-1)return -1;
+        match=i;
+      }
+      if(match!==-1)return match;
+      const floor=possible[0];
+      if(possible.length!==1||!sameSwipe(floor))return -1;
+      const root=doc.querySelector('#chat .mes[mesid="'+floor+'"] .mes_text');
+      const visible=compact(root?.textContent);
+      return root&&lines.every(l=>l&&visible.includes(l))?floor:-1;
     }
     function archive(row){
       backScroll=view().scrollTop;focusId=row.id;render();
@@ -5733,12 +5783,17 @@ const nlScenes=(() => {
       }
       const map=new Map(),cut=period?day(Date.now()-(period-1)*86400000):'';
       let total=0;
-      const names=new Map(presets().map(e=>[String(e.id),e.name]));
+      const names=new Map(),unique=new Map(),current=scope();
+      for(const e of presets()){
+        const id=String(e.id),name=e.name.trim();
+        names.set(id,e.name);
+        unique.set(name,unique.has(name)?'':id);
+      }
       for(const row of rows){
         const bucket=row.zone||row.count!==1?row.day:day(row.last);
-        if(bucket<cut||(!all&&!here(row)))continue;
+        if(bucket<cut||(!all&&(row.chat!==current.chat||row.card!==current.card)))continue;
         total+=row.count;
-        const id=row.presetId||identify(row.artist),key=id?'id:'+id:'name:'+row.artist;
+        const id=row.presetId||unique.get(row.artist),key=id?'id:'+id:'name:'+row.artist;
         const prev=map.get(key);
         map.set(key,{artist:names.get(id)||row.artist,count:(prev?.count||0)+row.count,last:Math.max(prev?.last||0,row.last)});
       }
@@ -5815,7 +5870,15 @@ const nlScenes=(() => {
       try{
         await migrate();
         if(tab==='artist')rows=await store(s=>s.getAll(w.IDBKeyRange.bound('count:','count:\uffff')),false);
-        else{await syncStars();rows=await store(s=>s.index('time').getAll(),false)}
+        else if(tab==='scene'){
+          rows=[];
+          const keys=await store(s=>readScenes(s,row=>rows.push(row)),false);
+          if(ticket===version)applyStars(keys);
+        }else{
+          rows=await store(s=>s.getAll(w.IDBKeyRange.bound('star:prompt:','star:prompt:\uffff')),false);
+          rows=rows.filter(r=>r.star&&!r.deleted).sort((a,b)=>a.time-b.time);
+          if(ticket===version)applyStars(rows.map(r=>r.id));
+        }
       }catch{panel.textContent='无法读取足迹，请检查浏览器是否允许本地存储';return}
       if(ticket!==version)return;
       const scroll=panel.scrollTop;
