@@ -3,7 +3,7 @@
    弹窗内检查是否最新、显示更新内容、可选更新。不会自动检测。 */
 (function() {
     "use strict";
-    var LOCAL_VERSION = "1.7.1";
+    var LOCAL_VERSION = "1.7.2";
     var EXT_NAME = "/nai-preset-switcher"; // 扩展文件夹名，服务端会补全为 third-party/<name>
     var PANEL_ID = "nai-lib-panel-v2";
     var BAR_ID = "nai-update-bar";
@@ -2295,6 +2295,33 @@
             parsedVibes: nlParsedImageVibes(meta)
         }
     }
+    // Keep previews sharp on high-density screens without syncing full-size images.
+    async function nlEncodePreview(img) {
+        const width=img.naturalWidth, height=img.naturalHeight;
+        if (!width || !height) return "";
+        const canvas=s.createElement("canvas");
+        const ctx=canvas.getContext("2d");
+        const encode=(type,quality)=>new Promise(resolve=>canvas.toBlob(resolve,type,quality));
+        let blob;
+        for (const [edge,quality] of [[960,.89],[848,.83],[720,.78]]) {
+            const scale=Math.min(1,edge/Math.max(width,height));
+            canvas.width=Math.max(1,Math.round(width*scale));
+            canvas.height=Math.max(1,Math.round(height*scale));
+            ctx.imageSmoothingEnabled=true;
+            ctx.imageSmoothingQuality="high";
+            ctx.drawImage(img,0,0,canvas.width,canvas.height);
+            blob=await encode("image/webp",quality);
+            if (!blob || blob.type!=="image/webp") blob=await encode("image/jpeg",quality);
+            if (blob && blob.size<=128*1024) break;
+        }
+        if (!blob) throw new Error("无法生成预览图");
+        return new Promise((resolve,reject)=>{
+            const reader=new FileReader();
+            reader.onload=()=>resolve(reader.result);
+            reader.onerror=()=>reject(reader.error);
+            reader.readAsDataURL(blob);
+        });
+    }
     async function C(e) {
         const t = URL.createObjectURL(e);
         try {
@@ -2302,14 +2329,7 @@
                 const r = new Image;
                 r.onload = () => e(r), r.onerror = n, r.src = t
             });
-            let n = e.naturalWidth,
-                r = e.naturalHeight;
-            if (!n || !r) return "";
-            const a = 480,
-                i = Math.min(1, a / Math.max(n, r));
-            n = Math.round(n * i), r = Math.round(r * i);
-            const o = s.createElement("canvas");
-            return o.width = n, o.height = r, o.getContext("2d").drawImage(e, 0, 0, n, r), o.toDataURL("image/jpeg", .82)
+            return await nlEncodePreview(e)
         } catch (e) {
             return ""
         } finally {
@@ -3914,10 +3934,30 @@ EX && EX.remove();
         const $ = i.querySelector("#nl-dthumbimg"),
             S = i.querySelector("#nl-dthumbfile");
         if ($) {
+            let original;
+            if(n.originalKey)nlOriginalStore("get",n.originalKey).then(async file=>{
+                if(!file||!$.isConnected)return;
+                const url=URL.createObjectURL(file);
+                try{
+                    const probe=new Image();
+                    probe.src=url;
+                    await probe.decode();
+                    if(!$.isConnected)return;
+                    original=file;
+                    $.src=url;
+                    await $.decode();
+                }finally{URL.revokeObjectURL(url)}
+            }).catch(()=>{if(original){original=null;$.src=n.thumb}});
             $.addEventListener("click", function(e) {
                 e.stopPropagation();
                 $._nlDThumbClickT && clearTimeout($._nlDThumbClickT), $._nlDThumbClickT = setTimeout(function() {
-                    $._nlDThumbClickT = null, n.thumb ? nlShowImagePreview(n.thumb, n.name) : E("该预设暂无预览图", "info")
+                    $._nlDThumbClickT = null;
+                    if(original){
+                        const url=URL.createObjectURL(original);
+                        nlShowImagePreview(url,n.name);
+                        setTimeout(()=>URL.revokeObjectURL(url),60000);
+                    }else if(n.thumb)nlShowImagePreview(n.thumb,n.name);
+                    else E("该预设暂无预览图", "info")
                 }, 260)
             });
             $.addEventListener("dblclick", function(e) {
@@ -5636,7 +5676,8 @@ const nlScenes=(() => {
           try{
             await cache;
             if(!b.isConnected||seen.get(img)!==src)return;
-            row.thumb=await thumbnail(src).catch(()=>null);
+            if(!stars.has(starKey(row.prompt)))row.thumb=await thumbnail(src).catch(()=>null);
+            if(!b.isConnected||seen.get(img)!==src)return;
             await toggleStar(row,b);
           }catch{failed()}finally{b.disabled=false}
         };
@@ -5671,10 +5712,7 @@ const nlScenes=(() => {
     async function thumbnail(src){
       if(typeof src!=='string'||! /^(blob:|data:image\/(png|jpeg|webp|avif|gif);base64,)/i.test(src))return;
       const img=new w.Image();img.src=src;await img.decode();
-      const scale=Math.min(1,288/Math.max(img.width,img.height)),canvas=doc.createElement('canvas');
-      canvas.width=Math.max(1,img.width*scale);canvas.height=Math.max(1,img.height*scale);
-      canvas.getContext('2d').drawImage(img,0,0,canvas.width,canvas.height);
-      return canvas.toDataURL('image/webp',.70);
+      return nlEncodePreview(img);
     }
     function event(type,data){
       if(!data?.id||data.testMode||data.isVideo)return;
