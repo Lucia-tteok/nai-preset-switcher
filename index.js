@@ -3,7 +3,7 @@
    弹窗内检查是否最新、显示更新内容、可选更新。不会自动检测。 */
 (function() {
     "use strict";
-    var LOCAL_VERSION = "1.7.2";
+    var LOCAL_VERSION = "1.7.3";
     var EXT_NAME = "/nai-preset-switcher"; // 扩展文件夹名，服务端会补全为 third-party/<name>
     var PANEL_ID = "nai-lib-panel-v2";
     var BAR_ID = "nai-update-bar";
@@ -660,20 +660,73 @@
 
     function nlReadAllNaiParams() {
         var doc = window.parent && window.parent.document || s,
-            out = {};
+            model = nlCurrentModel(),
+            out = model ? { novelaimode: model } : {};
         NAI_PARAM_FIELDS.forEach(function(f) {
             try {
                 var el = doc.getElementById(f.id);
-                if (!el) return;
+                if (f.id === "novelaimode") return;
+                if (!el) {
+                    const value = W()?.[f.id];
+                    if (value != null) out[f.id] = value;
+                    return;
+                }
                 out[f.id] = "checkbox" === f.type ? !!el.checked : el.value;
             } catch (e) {}
         });
         return nlNormalizeNaiSizeParams(out)
     }
 
+    // The live model belongs to 智绘姬. Saved group and per-preset values are separate.
+    function nlCurrentModel() {
+        return W()?.novelaimode || s.getElementById("novelaimode")?.value || "";
+    }
+
+    function nlLiveParams(params) {
+        const model = nlCurrentModel();
+        return model ? { ...params, novelaimode: model } : params;
+    }
+
+    function nlShowCurrentModel() {
+        const field = s.getElementById("nl-set-pf-novelaimode");
+        const model = nlCurrentModel();
+        if (!field || !model || field.value === model) return;
+        if (!Array.from(field.options).some(o => o.value === model)) field.add(new Option(model, model));
+        field.value = model;
+    }
+
+    function nlSyncModel(value, source) {
+        const st = W(), model = String(value || "").trim();
+        const host = s.getElementById("novelaimode");
+        const listed = Array.from(host?.options || []).some(o => o.value === model);
+        const supported = NAI_PARAM_FIELDS.find(f => f.id === "novelaimode").options;
+        if (!model || (!listed && !supported.includes(model))) return false;
+        const changed = st && st.novelaimode !== model;
+        if (st) {
+            st.novelaimode = model;
+            if (changed && !listed) {
+                const saved = st.novelai_model_configs?.[model];
+                for (const field of NAI_PARAM_FIELDS) {
+                    if (field.id !== "novelaimode" && field.id !== "novelai_seed" && saved?.[field.id] != null)
+                        st[field.id] = saved[field.id];
+                }
+            }
+        }
+        if (listed && source !== host && (changed || host.value !== model)) {
+            host.value = model;
+            const NativeEvent = host.ownerDocument.defaultView.Event;
+            for (const type of ["input", "change"]) host.dispatchEvent(new NativeEvent(type, { bubbles: true }));
+        }
+        nlShowCurrentModel();
+        if (changed) X();
+        return !!st || listed;
+    }
+
     function nlWriteAllNaiParams(params) {
         if (!params) return !1;
-        params = nlNormalizeNaiSizeParams(params);
+        params = nlNormalizeNaiSizeParams({ ...params });
+        const st = W();
+        let dirty = false;
         var doc = window.parent && window.parent.document || s,
             jq = window.parent && (window.parent.jQuery || window.parent.$),
             wrote = !1;
@@ -683,10 +736,29 @@
                 try {
                     if (!(f.id in params)) return;
                     var el = doc.getElementById(f.id);
-                    if (!el) return;
+                    if (f.id === "novelaimode") {
+                        wrote = nlSyncModel(params[f.id]) || wrote;
+                        return;
+                    }
+                    const raw = params[f.id];
+                    if (raw == null || (raw === "" && f.id !== "novelai_seed" && f.id !== "UCP_novelai")) return;
+                    if (!el) {
+                        if (!st) return;
+                        const value = f.type === "checkbox" ? (raw === true || raw === "true" || raw === 1)
+                            : f.type === "number" && raw !== "" ? Number(raw) : raw;
+                        if (typeof value === "number" && !Number.isFinite(value)) return;
+                        st[f.id] = value;
+                        if (f.id !== "novelai_seed" && st.novelaimode && st.novelai_model_configs) {
+                            const config = st.novelai_model_configs[st.novelaimode] ??= {};
+                            config[f.id] = value;
+                        }
+                        dirty = wrote = true;
+                        return;
+                    }
+                    if (el.options && !Array.from(el.options).some(o => o.value === String(raw))) return;
                     if ("checkbox" === f.type) {
-                        el.checked = !!params[f.id];
-                        jq ? jq(el).prop("checked", !!params[f.id]).trigger("change") : el.dispatchEvent(new Event("change", { bubbles: !0 }))
+                        el.checked = raw === true || raw === "true" || raw === 1;
+                        el.dispatchEvent(new el.ownerDocument.defaultView.Event("change", { bubbles: true }))
                     } else {
                         el.value = params[f.id];
                         jq ? jq(el).val(params[f.id]).trigger("input").trigger("change") : (el.dispatchEvent(new Event("input", { bubbles: !0 })), el.dispatchEvent(new Event("change", { bubbles: !0 })))
@@ -697,6 +769,7 @@
         } finally {
             NL_NAI_PARAM_WRITING = !1
         }
+        if (dirty) X();
         return wrote
     }
 
@@ -729,10 +802,19 @@
         }, _saveNaiSettings(), !0
     }
 
-    function nlCreateParamGroup(name) {
+    function nlCreateParamGroup(name, params) {
         if (!(name = (name || "").trim())) return !1;
         var groups = nlGetParamGroups();
-        return !Object.prototype.hasOwnProperty.call(groups, name) && (nlSaveParamGroup(name, nlReadAllNaiParams()), !0)
+        return !Object.prototype.hasOwnProperty.call(groups, name) && nlSaveParamGroup(name, params || nlReadAllNaiParams())
+    }
+
+    function nlRebindParamGroup(st, oldName, newName) {
+        if (st.activeParamGroup === oldName) st.activeParamGroup = newName;
+        if (st.defaultParamGroup === oldName) st.defaultParamGroup = newName;
+        for (const entry of Object.values(st.entries || {})) {
+            if (entry?.naiParamGroup === oldName) entry.naiParamGroup = newName;
+        }
+        _saveNaiSettings();
     }
 
     function nlDeleteParamGroup(name) {
@@ -740,7 +822,11 @@
         var st = _getNaiSettings();
         if (!st) return !1;
         var groups = nlGetParamGroups();
-        return !!groups[name] && (delete groups[name], st.activeParamGroup === name && (st.activeParamGroup = ""), _saveNaiSettings(), !0)
+        if (!Object.hasOwn(groups,name)) return false;
+        delete groups[name];
+        nlEnsureDefaultParamGroup();
+        nlRebindParamGroup(st,name,nlGetParamGroups()[NL_DEFAULT_PARAM_GROUP] ? NL_DEFAULT_PARAM_GROUP : nlGetActiveParamGroup());
+        return true;
     }
 
     function nlRenameParamGroup(oldName, newName) {
@@ -749,7 +835,12 @@
         var st = _getNaiSettings();
         if (!st) return !1;
         var groups = nlGetParamGroups();
-        return !(!groups[oldName] || groups[newName]) && (groups[newName] = groups[oldName], delete groups[oldName], groups[newName].updatedAt = Date.now(), st.activeParamGroup === oldName && (st.activeParamGroup = newName), _saveNaiSettings(), !0)
+        if (!Object.hasOwn(groups,oldName) || groups[newName]) return false;
+        groups[newName] = groups[oldName];
+        delete groups[oldName];
+        groups[newName].updatedAt = Date.now();
+        nlRebindParamGroup(st,oldName,newName);
+        return true;
     }
 
     function nlApplyParamGroup(name) {
@@ -757,7 +848,18 @@
             g = groups[name];
         if (!g) return !1;
         var st = _getNaiSettings();
-        return st && (st.activeParamGroup = name, _saveNaiSettings()), nlWriteAllNaiParams(g.params)
+        if (st && st.activeParamGroup !== name) {
+            st.activeParamGroup = name;
+            _saveNaiSettings();
+        }
+        const written = nlWriteAllNaiParams(g.params);
+        const selector = s.getElementById("nl-set-param-group");
+        if (selector && selector.value !== name) {
+            selector.value = name;
+            nlRefreshVisibleParamInputs(name);
+        }
+        nlShowCurrentModel();
+        return written;
     }
 
     function nlGetActiveParamGroup() {
@@ -770,14 +872,20 @@
     }
 
     function nlApplyPresetParams(n) {
-        if (n && n.naiParamsSelected) return nlWriteAllNaiParams(n.naiParams || {});
+        if (n?.naiParamsSelected) {
+            nlEnsureDefaultParamGroup();
+            const params = { ...n.naiParams };
+            if (!params.novelaimode && n.naiModel) params.novelaimode = n.naiModel;
+            return nlWriteAllNaiParams(params);
+        }
+        if (!n?.naiParamGroup && n?.naiModel) return nlApplyChatuNaiParams(n);
         var groupName = n && n.naiParamGroup ? n.naiParamGroup : NL_DEFAULT_PARAM_GROUP;
         return groupName && nlGetParamGroups()[groupName] ? nlApplyParamGroup(groupName) : nlApplyChatuNaiParams(n)
     }
 
     function nlGetParamFieldOptions(f, val) {
         var options = f.options || [];
-        if (f.hostOptions) try {
+        if (f.hostOptions || f.id === "novelaimode") try {
             var doc = window.parent && window.parent.document || s,
                 host = doc.getElementById(f.id);
             host && host.options && host.options.length && (options = Array.from(host.options).map(function(o) {
@@ -795,10 +903,12 @@
         params = params || {};
         return NAI_PARAM_FIELDS.map(function(f) {
             var val = f.id in params ? params[f.id] : "";
+            if (f.id === "novelaimode" && !val) val = nlCurrentModel();
+            if (f.id === "novelai_size" && !val && (params.novelai_width || params.novelai_height)) val = "custom";
             if ("select" === f.type) {
                 var optsHtml = nlGetParamFieldOptions(f, val).map(function(o) {
                     var ov = void 0 !== o.v ? o.v : o,
-                    ot = void 0 !== o.t ? o.t : o;
+                    ot = f.id === "novelai_size" && ov === "custom" ? "自定义" : void 0 !== o.t ? o.t : o;
                     return '<option value="' + k(ov) + '"' + (String(val) === String(ov) ? " selected" : "") + ">" + k(ot) + "</option>"
                 }).join("");
                 return '<label style="font-size:12px;color:#566472;">' + k(f.label) + '<select class="nl-input" id="' + idPrefix + f.id + '" data-pf="' + k(f.id) + '" style="margin-top:4px;">' + optsHtml + "</select></label>"
@@ -852,28 +962,31 @@
         var panel = s.getElementById(r);
         if (!panel) return;
         var groups = nlGetParamGroups(), params = groupName && groups[groupName] && groups[groupName].params || nlReadAllNaiParams(), setFields = panel.querySelector("#nl-set-param-fields"), setSel = panel.querySelector("#nl-set-param-group"), detailFields = panel.querySelector("#nl-dparam-fields"), detailSel = panel.querySelector("#nl-dparam-group");
-        setFields && setSel && (!groupName || setSel.value === groupName) && nlFillParamFieldInputs(setFields, "nl-set-pf-", params);
+        setFields && setSel && (!groupName || setSel.value === groupName) && nlFillParamFieldInputs(setFields, "nl-set-pf-", nlLiveParams(params));
         detailFields && detailSel && detailSel.value !== "__preset__" && (!groupName || detailSel.value === groupName) && nlFillParamFieldInputs(detailFields, "nl-dparam-pf-", params)
     }
 
-    function nlBindChatuNaiParamReverseSync() {
-        var doc = window.parent && window.parent.document || s;
-        NAI_PARAM_FIELDS.forEach(function(f) {
-            try {
-                var el = doc.getElementById(f.id);
-                if (!el || el._nlNaiParamReverseBound) return;
-                el._nlNaiParamReverseBound = !0;
-                ["input", "change"].forEach(function(ev) {
-                    el.addEventListener(ev, function() {
-                        if (NL_NAI_PARAM_WRITING) return;
-                        var groupName = nlGetActiveParamGroup() || NL_DEFAULT_PARAM_GROUP, params = nlReadAllNaiParams();
-                        nlSaveParamGroup(groupName, params);
-                        nlRefreshVisibleParamInputs(groupName)
-                    })
-                })
-            } catch (e) {}
-        })
+    // Delegate once so rebuilding the 智绘姬 settings dialog never drops the binding.
+    function nlOnNativeParam(ev) {
+        const el = ev.target;
+        if (NL_NAI_PARAM_WRITING || !el.id || !NAI_PARAM_FIELDS.some(f => f.id === el.id)) return;
+        const group = nlGetActiveParamGroup() || NL_DEFAULT_PARAM_GROUP;
+        const old = nlGetParamGroups()[group]?.params || {};
+        if (el.id === "novelaimode") {
+            if (!nlSyncModel(el.value, el)) return;
+            if (old.novelaimode !== el.value) nlSaveParamGroup(group, { ...old, novelaimode: el.value });
+        } else {
+            const params = { ...old, [el.id]: el.type === "checkbox" ? el.checked : el.value };
+            if (el.id === "novelai_width" || el.id === "novelai_height") delete params.novelai_size;
+            nlSaveParamGroup(group, params);
+        }
+        nlRefreshVisibleParamInputs(group);
     }
+    s.addEventListener("input", nlOnNativeParam, true);
+    s.addEventListener("change", nlOnNativeParam, true);
+    window.parent?.jQuery?.(s).on("change.nlNaiModel", "#novelaimode", ev => {
+        if (!ev.originalEvent) nlOnNativeParam(ev);
+    });
 
     function nlGetFloatingEnabled() {
         var e = _getNaiSettings();
@@ -1430,99 +1543,18 @@
         })()
     }
 
-    function nlGetChatuNaiParams() {
-        var e = window.parent && window.parent.document || s,
-            t = {};
-        [{
-            id: "novelaimode",
-            key: "naiModel"
-        }, {
-            id: "UCP_novelai",
-            key: "naiNegativeQualityPreset"
-        }, {
-            id: "novelai_straight_alpha",
-            key: "naiStraightAlpha",
-            type: "checkbox"
-        }, {
-            id: "novelai_sampler",
-            key: "naiSampler"
-        }, {
-            id: "novelai_steps",
-            key: "naiSteps"
-        }, {
-            id: "nai3Scale",
-            key: "naiPromptGuidance"
-        }, {
-            id: "cfg_rescale",
-            key: "naiPromptGuidanceRescale"
-        }].forEach(function(n) {
-            try {
-                var r = e.getElementById(n.id);
-                r && (t[n.key] = "checkbox" === n.type ? !!r.checked : r.value)
-            } catch (e) {}
-        });
-        return t
-    }
-
-    function nlApplyChatuNaiParams(e) {
-        if (!e) return !1;
-        var t = window.parent && window.parent.document || s,
-            n = window.parent && (window.parent.jQuery || window.parent.$),
-            r = !1;
-        [{
-            id: "novelaimode",
-            key: "naiModel"
-        }, {
-            id: "UCP_novelai",
-            key: "naiNegativeQualityPreset"
-        }, {
-            id: "novelai_straight_alpha",
-            key: "naiStraightAlpha",
-            type: "checkbox"
-        }, {
-            id: "novelai_sampler",
-            key: "naiSampler"
-        }, {
-            id: "novelai_steps",
-            key: "naiSteps"
-        }, {
-            id: "nai3Scale",
-            key: "naiPromptGuidance"
-        }, {
-            id: "cfg_rescale",
-            key: "naiPromptGuidanceRescale"
-        }].forEach(function(a) {
-            try {
-                if (void 0 === e[a.key] || null === e[a.key]) return;
-                var i = t.getElementById(a.id);
-                if (!i) return;
-                if ("checkbox" === a.type) i.checked = !!e[a.key], n ? n(i).prop("checked", !!e[a.key]).trigger("change") : i.dispatchEvent(new Event("change", { bubbles: !0 }));
-                else i.value = e[a.key], n ? n(i).val(e[a.key]).trigger("input").trigger("change") : (i.dispatchEvent(new Event("input", {
-                    bubbles: !0
-                })), i.dispatchEvent(new Event("change", {
-                    bubbles: !0
-                })));
-                r = !0
-            } catch (e) {}
-        });
-        return r
-    }
-
-    function nlGetSettingsNaiParams(e) {
-        if (!e) return nlGetChatuNaiParams();
-        function t(t, n) {
-            var r = e.querySelector(t);
-            return r ? r.value : n
+    function nlApplyChatuNaiParams(entry) {
+        if (!entry) return false;
+        const params = {};
+        const keys = {
+            novelaimode: "naiModel", UCP_novelai: "naiNegativeQualityPreset",
+            novelai_straight_alpha: "naiStraightAlpha", novelai_sampler: "naiSampler",
+            novelai_steps: "naiSteps", nai3Scale: "naiPromptGuidance", cfg_rescale: "naiPromptGuidanceRescale"
+        };
+        for (const [id,key] of Object.entries(keys)) {
+            if (entry[key] != null) params[id] = entry[key];
         }
-        return {
-            naiModel: t("#nl-set-nai-model", ""),
-            naiNegativeQualityPreset: t("#nl-set-nai-negative-quality", ""),
-            naiStraightAlpha: !!(e.querySelector("#nl-set-nai-straight-alpha") && e.querySelector("#nl-set-nai-straight-alpha").checked),
-            naiSampler: t("#nl-set-nai-sampler", ""),
-            naiSteps: t("#nl-set-nai-steps", ""),
-            naiPromptGuidance: t("#nl-set-nai-guidance", ""),
-            naiPromptGuidanceRescale: t("#nl-set-nai-rescale", "")
-        }
+        return nlWriteAllNaiParams(params);
     }
 
     function oeCollectGroupStrengths(e) {
@@ -2627,12 +2659,11 @@
         var ns = _getNaiSettings() || {}, artistPools = nlRandomPools("artist"), vibePools = nlRandomPools("vibe"), artistId = ns.randomArtistPoolId || ("selected" === ns.randomArtistMode && artistPools[0] ? artistPools[0].id : "all"), vibeId = ns.randomVibePoolId || ("selected" === ns.randomVibeMode && vibePools[0] ? vibePools[0].id : "all");
         function options(pools, active, label) { return '<option value="all"'+("all"===active?" selected":"")+'>全部'+label+'</option>'+pools.map(function(pool){ return '<option value="'+k(pool.id)+'"'+(pool.id===active?" selected":"")+'>'+k(pool.name)+'</option>' }).join("")+'<option value="__new__">＋选择部分'+label+'</option>' }
         container.innerHTML = '<div style="font-size:13px;color:#566472;font-weight:600;margin-bottom:10px;">随机功能</div><div style="display:grid;gap:12px;"><div><label style="font-size:12px;display:flex;align-items:center;gap:6px;margin-bottom:6px;"><input type="checkbox" id="nl-random-artist-enabled"'+(ns.randomArtistEnabled?" checked":"")+'> 每次生图自动随机画师串</label><div style="display:flex;gap:6px;"><select class="nl-input" id="nl-random-artist-pool" style="flex:1;margin:0;">'+options(artistPools,artistId,"画师串")+'</select><button class="nl-btn ghost" id="nl-random-artist-edit" style="font-size:12px!important;padding:6px 9px!important;">编辑</button></div></div><div><label style="font-size:12px;display:flex;align-items:center;gap:6px;margin-bottom:6px;"><input type="checkbox" id="nl-random-vibe-enabled"'+(ns.randomVibeEnabled?" checked":"")+'> 每次生图自动随机 Vibe 组</label><div style="display:flex;gap:6px;"><select class="nl-input" id="nl-random-vibe-pool" style="flex:1;margin:0;">'+options(vibePools,vibeId," Vibe 组")+'</select><button class="nl-btn ghost" id="nl-random-vibe-edit" style="font-size:12px!important;padding:6px 9px!important;">编辑</button></div></div></div>';
-        function save() { ns.randomArtistEnabled = container.querySelector("#nl-random-artist-enabled").checked; ns.randomVibeEnabled = container.querySelector("#nl-random-vibe-enabled").checked; ns.randomArtistPoolId = container.querySelector("#nl-random-artist-pool").value; ns.randomVibePoolId = container.querySelector("#nl-random-vibe-pool").value; var st = W(); st && (st.randomYushe = "false", st.randomVibeGroup = "false", X()); _saveNaiSettings() }
+        function save() { ns.randomArtistEnabled = container.querySelector("#nl-random-artist-enabled").checked; ns.randomVibeEnabled = container.querySelector("#nl-random-vibe-enabled").checked; ns.randomArtistPoolId = container.querySelector("#nl-random-artist-pool").value; ns.randomVibePoolId = container.querySelector("#nl-random-vibe-pool").value; _saveNaiSettings() }
         async function handle(kind) { var isArtist = "artist"===kind, select = container.querySelector(isArtist?"#nl-random-artist-pool":"#nl-random-vibe-pool"), pools = nlRandomPools(kind), pool = pools.filter(function(p){ return p.id === select.value })[0]; if ("__new__"===select.value) return void nlOpenRandomPoolEditor(kind, null, function(){ nlRenderRandomSettings(container) }); if (pool) nlOpenRandomPoolEditor(kind, pool, function(){ nlRenderRandomSettings(container) }); }
         container.onchange = function(ev){ if (ev.target && /-pool$/.test(ev.target.id) && "__new__"===ev.target.value) handle(ev.target.id.indexOf("artist")>=0?"artist":"vibe"); else save() };
         container.querySelector("#nl-random-artist-edit").onclick = function(){ artistId = container.querySelector("#nl-random-artist-pool").value; if ("all"===artistId) return void nlOpenRandomPoolEditor("artist", null, function(){ nlRenderRandomSettings(container) }); handle("artist") };
         container.querySelector("#nl-random-vibe-edit").onclick = function(){ vibeId = container.querySelector("#nl-random-vibe-pool").value; if ("all"===vibeId) return void nlOpenRandomPoolEditor("vibe", null, function(){ nlRenderRandomSettings(container) }); handle("vibe") };
-        save()
     }
 
     function nlPickDifferent(pool, lastValue, valueOf) {
@@ -2645,20 +2676,20 @@
     function nlRandomizeForGeneration() {
         var ns = _getNaiSettings() || {}, st = W(), pickedArtist = null, pickedVibe = "";
         if (!st) return;
-        st.randomYushe = "false", st.randomVibeGroup = "false";
+        if (!ns.randomArtistEnabled && !ns.randomVibeEnabled) return;
         if (ns.randomArtistEnabled) {
             var entries = ns.entries && "object" == typeof ns.entries ? Object.values(ns.entries) : [], artistGroup = nlRandomPools("artist").find(pool => pool.id === ns.randomArtistPoolId);
             const allowed = artistGroup && new Set(artistGroup.items);
             const artistPool = allowed ? entries.filter(ent => allowed.has(ent.id)) : entries;
-            pickedArtist = nlPickDifferent(artistPool, ns.randomArtistLastId || "", function(ent){ return ent.id });
-            if (pickedArtist) { ns.randomArtistLastId = pickedArtist.id; applyPresetEntry(pickedArtist, { silent: !0 }) }
+            pickedArtist = nlPickDifferent(artistPool, nlCurrentPresetName() || ns.entries?.[ns.randomArtistLastId]?.name, ent => ent.name);
+            if (pickedArtist) { st.randomYushe = "false"; ns.randomArtistLastId = pickedArtist.id; applyPresetEntry(pickedArtist, { silent: !0 }) }
         }
         if (ns.randomVibeEnabled) {
             var groups = re() || {}, names = Object.keys(groups).filter(function(name){ return groups[name] && Array.isArray(groups[name].vibes) && groups[name].vibes.length > 0 });
             var vibeGroup = nlRandomPools("vibe").find(pool => pool.id === ns.randomVibePoolId);
             if (vibeGroup) { const allowed = new Set(vibeGroup.items); names = names.filter(name => allowed.has(name)); }
             pickedVibe = nlPickDifferent(names, ns.randomVibeLastGroup || "", function(name){ return name }) || "";
-            if (pickedVibe) { ns.randomVibeLastGroup = pickedVibe; oeSyncEnabled(!0); oeSetCurrentGroup(pickedVibe, !0) }
+            if (pickedVibe) { st.randomVibeGroup = "false"; ns.randomVibeLastGroup = pickedVibe; oeSyncEnabled(!0); oeSetCurrentGroup(pickedVibe, !0) }
         }
         (pickedArtist || pickedVibe) && _saveNaiSettings()
     }
@@ -2682,14 +2713,13 @@
         const e = s.getElementById(r).querySelector('.nl-body[data-view="parse"]'),
             t = c;
         nlEnsureDefaultParamGroup();
-        nlBindChatuNaiParamReverseSync();
         var currentParamGroup = nlGetActiveParamGroup(),
             currentParamGroups = nlGetParamGroups(),
             currentNaiParams = currentParamGroup && currentParamGroups[currentParamGroup] && currentParamGroups[currentParamGroup].params ? currentParamGroups[currentParamGroup].params : nlReadAllNaiParams(),
             currentParamKeys = Object.keys(currentParamGroups).sort(function(a,b){ return a===NL_DEFAULT_PARAM_GROUP?-1:b===NL_DEFAULT_PARAM_GROUP?1:a.localeCompare(b,"zh-CN"); }),
             currentParamOptions = currentParamKeys.map(function(g){ return '<option value="'+k(g)+'"'+(g===currentParamGroup?' selected':'')+'>'+k(g)+'</option>'; }).join(""),
             floatingImage = (_getNaiSettings() || {}).floatingBallImage || "";
-        e.innerHTML = `\n<div class="nl-drop" id="nl-drop" style="${t?"display:none;":""}">点击或拖入 NovelAI / SD 图片解析提示词</div>\n<input type="file" id="nl-file" accept="image/*" style="display:none;">\n<div class="nl-drop" id="nl-directimport" style="margin-top:10px;${t?"display:none;":""}">直接导入（手动填写）</div>\n<div class="nl-field" id="nl-floating-settings" style="margin-top:10px;border:1px solid rgba(120,140,160,.25);border-radius:10px;padding:10px;background:rgba(255,255,255,.5);${t?"display:none;":""}"><div style="display:flex;align-items:center;justify-content:space-between;gap:12px;"><div><div style="font-size:13px;color:#566472;font-weight:600;">悬浮球</div><div style="font-size:12px;color:#8a97a4;margin-top:3px;">可显示当前预设预览图或自定义图片</div></div><label style="display:inline-flex;align-items:center;gap:6px;font-size:13px;color:#566472;white-space:nowrap;"><input type="checkbox" id="nl-floating-toggle"${nlGetFloatingEnabled()?" checked":""}> 开启悬浮球</label></div><div style="display:flex;align-items:center;gap:8px;margin-top:9px;"><div id="nl-floating-preview" style="width:36px;height:36px;flex:none;border-radius:50%;overflow:hidden;display:flex;align-items:center;justify-content:center;background:rgba(120,140,160,.12);font-size:10px;color:#8a97a4;">${floatingImage?`<img src="${k(floatingImage)}" style="width:100%;height:100%;object-fit:cover;">`:'当前'}</div><button class="nl-btn ghost" id="nl-floating-image-pick" style="font-size:12px!important;padding:6px 9px!important;min-height:30px!important;">选择图片</button><button class="nl-btn ghost" id="nl-floating-image-reset" style="font-size:12px!important;padding:6px 9px!important;min-height:30px!important;"${floatingImage?'':' disabled'}>恢复当前预设</button><input type="file" id="nl-floating-image-file" accept="image/*" style="display:none;"></div></div>\n<div class="nl-field" id="nl-settings-nai-params" style="margin-top:10px;border:1px solid rgba(120,140,160,.25);border-radius:10px;padding:10px;background:rgba(255,255,255,.5);${t?"display:none;":""}"><div style="font-size:13px;color:#566472;font-weight:600;margin-bottom:8px;">智绘姬参数</div><div style="display:flex;align-items:center;gap:6px;margin-bottom:8px;"><select class="nl-input" id="nl-set-param-group" style="flex:1 1 auto;min-width:0;margin:0;">${currentParamOptions || '<option value="">（暂无参数组）</option>'}</select><button class="nl-btn ghost nl-set-param-btn" data-pa="new" style="flex:0 0 auto;font-size:11px!important;padding:4px 6px!important;min-height:26px!important;line-height:1.1!important;">新建</button><button class="nl-btn ghost nl-set-param-btn" data-pa="rename" style="flex:0 0 auto;font-size:11px!important;padding:4px 6px!important;min-height:26px!important;line-height:1.1!important;">重命名</button><button class="nl-btn ghost nl-set-param-btn" data-pa="del" style="flex:0 0 auto;font-size:11px!important;padding:4px 6px!important;min-height:26px!important;line-height:1.1!important;">删组</button></div><div id="nl-set-param-fields" style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;">${nlRenderParamFieldInputs("nl-set-pf-", currentNaiParams)}</div></div>\n<div id="nl-result" style="${t?"":"display:none;"}"><div class="nl-field"><div class="nl-label"><span>来源：${t?k(t.source||""):""}</span></div>${t&&t.thumb?`<img src="${t.thumb}" class="nl-dimg" id="nl-parse-thumb" style="max-height:200px;margin-bottom:6px;cursor:pointer;" title="点击更换">`:'<div id="nl-parse-thumb" style="cursor:pointer;text-align:center;padding:16px;border:1px dashed rgba(120,140,160,.3);border-radius:10px;color:#8a97a4;font-size:13px;">点击上传预览图（可选）</div>'}<input type="file" id="nl-parse-thumbfile" accept="image/*" style="display:none;"></div><div class="nl-field"><div class="nl-label"><span>正面提示词</span><span class="nl-acts" style="display:inline-flex;align-items:center;gap:9px;"><span class="nl-copy" data-copy="pos" style="cursor:pointer;color:#7a8794;font-size:14px;line-height:1;" title="复制">⧉</span><span class="nl-expand" data-exp="pos" style="cursor:pointer;color:#7a8794;font-size:18px;line-height:1;" title="展开">⤢</span></span></div><textarea class="nl-ta" id="nl-pos">${t?k(t.positive||""):""}</textarea></div><div class="nl-field"><div class="nl-label"><span>负面提示词</span><span class="nl-acts" style="display:inline-flex;align-items:center;gap:9px;"><span class="nl-copy" data-copy="neg" style="cursor:pointer;color:#7a8794;font-size:14px;line-height:1;" title="复制">⧉</span><span class="nl-expand" data-exp="neg" style="cursor:pointer;color:#7a8794;font-size:18px;line-height:1;" title="展开">⤢</span></span></div><textarea class="nl-ta" id="nl-neg">${t?k(t.negative||""):""}</textarea></div><div class="nl-field"><div class="nl-label"><span>命名</span></div><input class="nl-input" id="nl-name" placeholder="给这组提示词起个名字，例如：清冷古风少女"></div><div class="nl-field"><div class="nl-label"><span>预设标签</span></div><div class="nl-tags" id="nl-parse-tags" style="cursor:pointer;min-height:32px;padding:6px;border:1px solid rgba(120,140,160,.25);border-radius:10px;background:rgba(255,255,255,.7);"><span class="nl-tag" style="color:#8a97a4;border:1px dashed #aaa;background:transparent;">点击选择标签</span></div></div><div class="nl-btnrow"><button class="nl-btn ghost" id="nl-parse-close" style="font-size:12px!important;padding:6px 7px!important;min-height:30px!important;line-height:1.1!important;box-sizing:border-box!important;">关闭</button><button class="nl-btn" id="nl-save" style="font-size:12px!important;padding:6px 7px!important;min-height:30px!important;line-height:1.1!important;box-sizing:border-box!important;">保存到收藏库</button></div>\n</div>`;
+        e.innerHTML = `\n<div class="nl-drop" id="nl-drop" style="${t?"display:none;":""}">点击或拖入 NovelAI / SD 图片解析提示词</div>\n<input type="file" id="nl-file" accept="image/*" style="display:none;">\n<div class="nl-drop" id="nl-directimport" style="margin-top:10px;${t?"display:none;":""}">直接导入（手动填写）</div>\n<div class="nl-field" id="nl-floating-settings" style="margin-top:10px;border:1px solid rgba(120,140,160,.25);border-radius:10px;padding:10px;background:rgba(255,255,255,.5);${t?"display:none;":""}"><div style="display:flex;align-items:center;justify-content:space-between;gap:12px;"><div><div style="font-size:13px;color:#566472;font-weight:600;">悬浮球</div><div style="font-size:12px;color:#8a97a4;margin-top:3px;">可显示当前预设预览图或自定义图片</div></div><label style="display:inline-flex;align-items:center;gap:6px;font-size:13px;color:#566472;white-space:nowrap;"><input type="checkbox" id="nl-floating-toggle"${nlGetFloatingEnabled()?" checked":""}> 开启悬浮球</label></div><div style="display:flex;align-items:center;gap:8px;margin-top:9px;"><div id="nl-floating-preview" style="width:36px;height:36px;flex:none;border-radius:50%;overflow:hidden;display:flex;align-items:center;justify-content:center;background:rgba(120,140,160,.12);font-size:10px;color:#8a97a4;">${floatingImage?`<img src="${k(floatingImage)}" style="width:100%;height:100%;object-fit:cover;">`:'当前'}</div><button class="nl-btn ghost" id="nl-floating-image-pick" style="font-size:12px!important;padding:6px 9px!important;min-height:30px!important;">选择图片</button><button class="nl-btn ghost" id="nl-floating-image-reset" style="font-size:12px!important;padding:6px 9px!important;min-height:30px!important;"${floatingImage?'':' disabled'}>恢复当前预设</button><input type="file" id="nl-floating-image-file" accept="image/*" style="display:none;"></div></div>\n<div class="nl-field" id="nl-settings-nai-params" style="margin-top:10px;border:1px solid rgba(120,140,160,.25);border-radius:10px;padding:10px;background:rgba(255,255,255,.5);${t?"display:none;":""}"><div style="font-size:13px;color:#566472;font-weight:600;margin-bottom:8px;">智绘姬参数</div><div style="display:flex;align-items:center;gap:6px;margin-bottom:8px;"><select class="nl-input" id="nl-set-param-group" style="flex:1 1 auto;min-width:0;margin:0;">${currentParamOptions || '<option value="">（暂无参数组）</option>'}</select><button class="nl-btn ghost nl-set-param-btn" data-pa="new" style="flex:0 0 auto;font-size:11px!important;padding:4px 6px!important;min-height:26px!important;line-height:1.1!important;">新建</button><button class="nl-btn ghost nl-set-param-btn" data-pa="rename" style="flex:0 0 auto;font-size:11px!important;padding:4px 6px!important;min-height:26px!important;line-height:1.1!important;">重命名</button><button class="nl-btn ghost nl-set-param-btn" data-pa="del" style="flex:0 0 auto;font-size:11px!important;padding:4px 6px!important;min-height:26px!important;line-height:1.1!important;">删组</button></div><div id="nl-set-param-fields" style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;">${nlRenderParamFieldInputs("nl-set-pf-", nlLiveParams(currentNaiParams))}</div></div>\n<div id="nl-result" style="${t?"":"display:none;"}"><div class="nl-field"><div class="nl-label"><span>来源：${t?k(t.source||""):""}</span></div>${t&&t.thumb?`<img src="${t.thumb}" class="nl-dimg" id="nl-parse-thumb" style="max-height:200px;margin-bottom:6px;cursor:pointer;" title="点击更换">`:'<div id="nl-parse-thumb" style="cursor:pointer;text-align:center;padding:16px;border:1px dashed rgba(120,140,160,.3);border-radius:10px;color:#8a97a4;font-size:13px;">点击上传预览图（可选）</div>'}<input type="file" id="nl-parse-thumbfile" accept="image/*" style="display:none;"></div><div class="nl-field"><div class="nl-label"><span>正面提示词</span><span class="nl-acts" style="display:inline-flex;align-items:center;gap:9px;"><span class="nl-copy" data-copy="pos" style="cursor:pointer;color:#7a8794;font-size:14px;line-height:1;" title="复制">⧉</span><span class="nl-expand" data-exp="pos" style="cursor:pointer;color:#7a8794;font-size:18px;line-height:1;" title="展开">⤢</span></span></div><textarea class="nl-ta" id="nl-pos">${t?k(t.positive||""):""}</textarea></div><div class="nl-field"><div class="nl-label"><span>负面提示词</span><span class="nl-acts" style="display:inline-flex;align-items:center;gap:9px;"><span class="nl-copy" data-copy="neg" style="cursor:pointer;color:#7a8794;font-size:14px;line-height:1;" title="复制">⧉</span><span class="nl-expand" data-exp="neg" style="cursor:pointer;color:#7a8794;font-size:18px;line-height:1;" title="展开">⤢</span></span></div><textarea class="nl-ta" id="nl-neg">${t?k(t.negative||""):""}</textarea></div><div class="nl-field"><div class="nl-label"><span>命名</span></div><input class="nl-input" id="nl-name" placeholder="给这组提示词起个名字，例如：清冷古风少女"></div><div class="nl-field"><div class="nl-label"><span>预设标签</span></div><div class="nl-tags" id="nl-parse-tags" style="cursor:pointer;min-height:32px;padding:6px;border:1px solid rgba(120,140,160,.25);border-radius:10px;background:rgba(255,255,255,.7);"><span class="nl-tag" style="color:#8a97a4;border:1px dashed #aaa;background:transparent;">点击选择标签</span></div></div><div class="nl-btnrow"><button class="nl-btn ghost" id="nl-parse-close" style="font-size:12px!important;padding:6px 7px!important;min-height:30px!important;line-height:1.1!important;box-sizing:border-box!important;">关闭</button><button class="nl-btn" id="nl-save" style="font-size:12px!important;padding:6px 7px!important;min-height:30px!important;line-height:1.1!important;box-sizing:border-box!important;">保存到收藏库</button></div>\n</div>`;
         if (t) {
             var parsedOptionsHtml = nlParsedOptionHtml(t), nameField = e.querySelector("#nl-name");
             parsedOptionsHtml && nameField && nameField.closest(".nl-field").insertAdjacentHTML("beforebegin", parsedOptionsHtml);
@@ -2843,16 +2873,30 @@
             function saveApply(ev){
                 var cg = cur();
                 if (!cg) return;
+                if (ev.target.dataset.pf === "novelaimode") {
+                    const model = ev.target.value;
+                    nlSaveParamGroup(cg, { ...nlGetParamGroups()[cg]?.params, novelaimode: model });
+                    nlWriteAllNaiParams({ novelaimode: model });
+                    return;
+                }
                 ev && ev.target && ev.target.getAttribute("data-pf") === "novelai_size" && nlSyncParamSizeInputs(fields, "nl-set-pf-");
-                var params = nlReadParamFieldInputs(fields, "nl-set-pf-");
-                nlSaveParamGroup(cg, params);
-                nlApplyParamGroup(cg);
+                const field = ev.target, key = field.dataset.pf;
+                const patch = { [key]: field.type === "checkbox" ? field.checked : field.value };
+                const saved = { ...nlGetParamGroups()[cg]?.params };
+                if (key === "novelai_width" || key === "novelai_height") {
+                    const size = fields.querySelector("#nl-set-pf-novelai_size");
+                    if (size && /^\d+x\d+$/.test(size.value)) size.selectedIndex = -1;
+                    delete saved.novelai_size;
+                    const other = key === "novelai_width" ? "novelai_height" : "novelai_width";
+                    const input = fields.querySelector("#nl-set-pf-" + other);
+                    if (input?.value) saved[other] = input.value;
+                }
+                nlSaveParamGroup(cg, { ...saved, ...patch });
+                nlWriteAllNaiParams(patch);
             }
             function bindFields(){
                 fields.querySelectorAll("[data-pf]").forEach(function(el) {
-                    ["input", "change"].forEach(function(ev) {
-                        el.addEventListener(ev, saveApply)
-                    })
+                    el.addEventListener(el.tagName === "SELECT" || el.type === "checkbox" ? "change" : "input", saveApply)
                 });
                 fields.querySelectorAll("[data-nl-export]").forEach(function(btn) {
                     btn.addEventListener("click", async function(ev) {
@@ -2952,9 +2996,10 @@
                     vibeGroup: "默认组",
                     vibeStrengths: {}
                 },
-                _setpc = e.querySelector("#nl-settings-nai-params"),
-                naiParams = hasParsedOptions ? selectedParams : _setpc ? nlReadParamFieldInputs(_setpc, "nl-set-pf-") : nlGetSettingsNaiParams(e),
-                _activeParamGroup = nlGetActiveParamGroup(),
+                importedParams = Object.keys(selectedParams).length > 0,
+                independent = importedParams || !!n?.naiParamsSelected,
+                group = independent ? "" : n?.naiParamGroup || nlGetActiveParamGroup() || NL_DEFAULT_PARAM_GROUP,
+                naiParams = importedParams ? selectedParams : n?.naiParams || nlGetParamGroups()[group]?.params || nlReadAllNaiParams(),
                 r = {
                     id: n ? n.id : S(),
                     name: t,
@@ -2972,9 +3017,10 @@
                     naiSteps: naiParams.novelai_steps,
                     naiPromptGuidance: naiParams.nai3Scale,
                     naiPromptGuidanceRescale: naiParams.cfg_rescale,
-                    naiParamGroup: hasParsedOptions ? "" : n && n.naiParamGroup || NL_DEFAULT_PARAM_GROUP,
-                    naiParams: naiParams,
-                    naiParamsSelected: hasParsedOptions
+                    naiParamGroup: group,
+                    naiParams: { ...naiParams },
+                    independentParams: n?.independentParams,
+                    naiParamsSelected: independent
                 };
             try {
                 await nlSavePicture(r,n,c && c.originalFile,originalCheck.checked);
@@ -3672,7 +3718,7 @@ EX && EX.remove();
                 try {
                     t = (await I.all()).find(t => t.id !== n.id && (t.name || "").trim() === e) || null
                 } catch (e) {}
-                if (t) return E("已存在同名预设，请换个名字", "warning"), void(o.value = n.name);
+                if (t || Object.hasOwn(W()?.yushe || {},e)) return E("已存在同名预设，请换个名字", "warning"), void(o.value = n.name);
                 const l = n.name;
                 n.name = e, await I.put(n);
                 try {
@@ -3820,53 +3866,13 @@ EX && EX.remove();
                         return '<option value="' + k(e) + '"' + (e === n.vibeGroup ? " selected" : "") + ">" + k(e) + "</option>"
                     }).join(""), b.value = n.vibeGroup, I.put(n)) : b.innerHTML = '<option value="">（暂无 Vibe 组，去 Vibe 库新建）</option>', m()
                 }
-            }(), u && u.addEventListener("click", function() {
-                if (!W()) return void E("未检测到智绘姬（st-chatu8）", "error");
-                const e = (n.name || "").trim();
-                if (!e) return void E("该收藏没有名称", "warning");
-                Y(e, n.positive || "", n.negative || "");
-                nlApplyPresetParams(n);
-                const t = function(e) {
-                    var t = W();
-                    if (!t) return !1;
-                    t.yusheid_novelai = e;
-                    var n = t.yushe && t.yushe[e] || {};
-                    X();
-                    try {
-                        var r = window.parent && window.parent.document || s,
-                            a = window.parent && (window.parent.jQuery || window.parent.$),
-                            i = r.getElementById("yusheid_novelai");
-                        return i && (i.value = e, a && a(i).val(e)), [{
-                            id: "fixedPrompt_novelai",
-                            val: n.fixedPrompt || ""
-                        }, {
-                            id: "fixedPrompt_end_novelai",
-                            val: n.fixedPrompt_end || ""
-                        }, {
-                            id: "negativePrompt_novelai",
-                            val: n.negativePrompt || ""
-                        }].forEach(function(e) {
-                            var t = r.getElementById(e.id);
-                            t && (t.value = e.val, a ? a(t).val(e.val).trigger("input").trigger("change") : (t.dispatchEvent(new Event("input", {
-                                bubbles: !0
-                            })), t.dispatchEvent(new Event("change", {
-                                bubbles: !0
-                            }))))
-                        }), !0
-                    } catch (e) {}
-                    return !1
-                }(e);
-            applyPresetVibeBinding(n), async function() {
-                t ? E("已设为当前预设「" + e + "」", "success") : E("已写入预设，请在智绘姬面板确认", "info"), nlRefreshFloatingBall(), R(!1)
-            }()
-        });
+            }(), u && u.addEventListener("click", () => applyPresetEntry(n));
         (function(){
             var pg = i.querySelector("#nl-dparam-group"),
                 pf = i.querySelector("#nl-dparam-fields");
             if (!pg || !pf) return;
             const own = "__preset__", prefix = "nl-dparam-pf-";
             nlEnsureDefaultParamGroup();
-            nlBindChatuNaiParamReverseSync();
             const groups = nlGetParamGroups();
             pg.innerHTML = '<option value="__preset__">本串独立参数</option>' +
                 Object.keys(groups).sort((a,b) => a.localeCompare(b, "zh-CN"))
@@ -4860,7 +4866,7 @@ const nlScenes=(() => {
     const ns=_getNaiSettings()||{},group=nlRandomPools('artist').find(g=>g.id===ns.randomArtistPoolId);
     const items=(await I.all()).filter(x=>!group||group.items.includes(x.id));
     const choice=nlPickDifferent(items,nlCurrentPresetName(),x=>x.name);
-    if(choice)applyPresetEntry(choice);else notify('当前随机范围里没有收藏');
+    if(choice){ns.randomArtistLastId=choice.id;applyPresetEntry(choice);_saveNaiSettings()}else notify('当前随机范围里没有收藏');
   }
   function openDial(ball){
     if(dial){dismiss();return}
