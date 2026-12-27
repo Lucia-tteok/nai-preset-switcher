@@ -3,7 +3,7 @@
    弹窗内检查是否最新、显示更新内容、可选更新。不会自动检测。 */
 (function() {
     "use strict";
-    var LOCAL_VERSION = "1.8.0";
+    var LOCAL_VERSION = "1.8.1";
     var EXT_NAME = "/nai-preset-switcher"; // 扩展文件夹名，服务端会补全为 third-party/<name>
     var PANEL_ID = "nai-lib-panel-v2";
     var BAR_ID = "nai-update-bar";
@@ -2806,13 +2806,20 @@
         }
     }
 
+    function nlRememberParsed(key,checked){
+        const ns=_getNaiSettings();
+        if(!ns)return;
+        ns.parseSelection={...ns.parseSelection,[key]:checked};
+        _saveNaiSettings();
+    }
     function nlParsedOptionHtml(parsed) {
         if (!parsed) return "";
         var params = parsed.parsedParams || {}, vibes = parsed.parsedVibes || [], hasSize = "novelai_width" in params || "novelai_height" in params || "novelai_size" in params,
             keys = ["novelaimode","novelai_seed","novelai_steps","nai3Scale","__size__","novelai_sampler","nai3Variety","Schedule"].filter(function(key){ return "__size__" === key ? hasSize : key in params });
         if (!keys.length && !vibes.length) return "";
-        Array.isArray(parsed.selectedParamKeys) || (parsed.selectedParamKeys = keys.slice());
-        Array.isArray(parsed.selectedVibeIndexes) || (parsed.selectedVibeIndexes = vibes.map(function(_, i){ return i }));
+        const saved=_getNaiSettings()?.parseSelection;
+        parsed.selectedParamKeys ??= keys.filter(key=>saved?.[key]!==false);
+        parsed.selectedVibeIndexes ??= saved?.vibe===false ? [] : vibes.map((_,i)=>i);
         var paramHtml = keys.map(function(key) {
             var labels = { novelaimode:"模型", novelai_seed:"种子", novelai_steps:"步数", nai3Scale:"CFG 强度", __size__:"图像尺寸", novelai_sampler:"采样器", nai3Variety:"Variety+", Schedule:"噪声调度" }, value = "__size__" === key ? (params.novelai_width && params.novelai_height ? params.novelai_width+"x"+params.novelai_height : params.novelai_size) : params[key];
             return '<label style="display:inline-flex;align-items:center;gap:6px;padding:7px 10px;border:1px solid rgba(120,140,160,.24);border-radius:9px;font-size:12px;cursor:pointer;"><input type="checkbox" class="nl-parsed-param" data-param="'+k(key)+'"'+(parsed.selectedParamKeys.indexOf(key)>=0?' checked':'')+'> '+k(labels[key])+'：'+k(value)+'</label>'
@@ -3004,13 +3011,25 @@
             currentParamKeys = Object.keys(currentParamGroups).sort(function(a,b){ return a===NL_DEFAULT_PARAM_GROUP?-1:b===NL_DEFAULT_PARAM_GROUP?1:a.localeCompare(b,"zh-CN"); }),
             currentParamOptions = currentParamKeys.map(function(g){ return '<option value="'+k(g)+'"'+(g===currentParamGroup?' selected':'')+'>'+k(g)+'</option>'; }).join(""),
             floatingImage = (_getNaiSettings() || {}).floatingBallImage || "";
-        e.innerHTML = `\n<div class="nl-drop" id="nl-drop" style="${t?"display:none;":""}">点击或拖入 NovelAI / SD 图片解析提示词</div>\n<input type="file" id="nl-file" accept="image/*" style="display:none;">\n<div class="nl-drop" id="nl-directimport" style="margin-top:10px;${t?"display:none;":""}">直接导入（手动填写）</div>\n<div class="nl-field" id="nl-floating-settings" style="margin-top:10px;border:1px solid rgba(120,140,160,.25);border-radius:10px;padding:10px;background:rgba(255,255,255,.5);${t?"display:none;":""}"><div style="display:flex;align-items:center;justify-content:space-between;gap:12px;"><div><div style="font-size:13px;color:#566472;font-weight:600;">悬浮球</div><div style="font-size:12px;color:#8a97a4;margin-top:3px;">可显示当前预设预览图或自定义图片</div></div><label style="display:inline-flex;align-items:center;gap:6px;font-size:13px;color:#566472;white-space:nowrap;"><input type="checkbox" id="nl-floating-toggle"${nlGetFloatingEnabled()?" checked":""}> 开启悬浮球</label></div><div style="display:flex;align-items:center;gap:8px;margin-top:9px;"><div id="nl-floating-preview" style="width:36px;height:36px;flex:none;border-radius:50%;overflow:hidden;display:flex;align-items:center;justify-content:center;background:rgba(120,140,160,.12);font-size:10px;color:#8a97a4;">${floatingImage?`<img src="${k(floatingImage)}" style="width:100%;height:100%;object-fit:cover;">`:'当前'}</div><button class="nl-btn ghost" id="nl-floating-image-pick" style="font-size:12px!important;padding:6px 9px!important;min-height:30px!important;">选择图片</button><button class="nl-btn ghost" id="nl-floating-image-reset" style="font-size:12px!important;padding:6px 9px!important;min-height:30px!important;"${floatingImage?'':' disabled'}>恢复当前预设</button><input type="file" id="nl-floating-image-file" accept="image/*" style="display:none;"></div></div>\n<div class="nl-field" id="nl-settings-nai-params" style="margin-top:10px;border:1px solid rgba(120,140,160,.25);border-radius:10px;padding:10px;background:rgba(255,255,255,.5);${t?"display:none;":""}"><div style="font-size:13px;color:#566472;font-weight:600;margin-bottom:8px;">智绘姬参数</div><div style="display:flex;align-items:center;gap:6px;margin-bottom:8px;"><select class="nl-input" id="nl-set-param-group" style="flex:1 1 auto;min-width:0;margin:0;">${currentParamOptions || '<option value="">（暂无参数组）</option>'}</select><button class="nl-btn ghost nl-set-param-btn" data-pa="new" style="flex:0 0 auto;font-size:11px!important;padding:4px 6px!important;min-height:26px!important;line-height:1.1!important;">新建</button><button class="nl-btn ghost nl-set-param-btn" data-pa="rename" style="flex:0 0 auto;font-size:11px!important;padding:4px 6px!important;min-height:26px!important;line-height:1.1!important;">重命名</button><button class="nl-btn ghost nl-set-param-btn" data-pa="del" style="flex:0 0 auto;font-size:11px!important;padding:4px 6px!important;min-height:26px!important;line-height:1.1!important;">删组</button></div><div id="nl-set-param-fields" style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;">${nlRenderParamFieldInputs("nl-set-pf-", nlLiveParams(currentNaiParams))}</div></div>\n<div id="nl-result" style="${t?"":"display:none;"}"><div class="nl-field"><div class="nl-label"><span>来源：${t?k(t.source||""):""}</span></div>${t&&t.thumb?`<img src="${t.thumb}" class="nl-dimg" id="nl-parse-thumb" style="max-height:200px;margin-bottom:6px;cursor:pointer;" title="点击更换">`:'<div id="nl-parse-thumb" style="cursor:pointer;text-align:center;padding:16px;border:1px dashed rgba(120,140,160,.3);border-radius:10px;color:#8a97a4;font-size:13px;">点击上传预览图（可选）</div>'}<input type="file" id="nl-parse-thumbfile" accept="image/*" style="display:none;"></div><div class="nl-field"><div class="nl-label"><span>正面提示词</span><span class="nl-acts" style="display:inline-flex;align-items:center;gap:9px;"><span class="nl-copy" data-copy="pos" style="cursor:pointer;color:#7a8794;font-size:14px;line-height:1;" title="复制">⧉</span><span class="nl-expand" data-exp="pos" style="cursor:pointer;color:#7a8794;font-size:18px;line-height:1;" title="展开">⤢</span></span></div><textarea class="nl-ta" id="nl-pos">${t?k(t.positive||""):""}</textarea></div><div class="nl-field"><div class="nl-label"><span>负面提示词</span><span class="nl-acts" style="display:inline-flex;align-items:center;gap:9px;"><span class="nl-copy" data-copy="neg" style="cursor:pointer;color:#7a8794;font-size:14px;line-height:1;" title="复制">⧉</span><span class="nl-expand" data-exp="neg" style="cursor:pointer;color:#7a8794;font-size:18px;line-height:1;" title="展开">⤢</span></span></div><textarea class="nl-ta" id="nl-neg">${t?k(t.negative||""):""}</textarea></div><div class="nl-field"><div class="nl-label"><span>命名</span></div><input class="nl-input" id="nl-name" placeholder="给这组提示词起个名字，例如：清冷古风少女"></div><div class="nl-field"><div class="nl-label"><span>预设标签</span></div><div class="nl-tags" id="nl-parse-tags" style="cursor:pointer;min-height:32px;padding:6px;border:1px solid rgba(120,140,160,.25);border-radius:10px;background:rgba(255,255,255,.7);"><span class="nl-tag" style="color:#8a97a4;border:1px dashed #aaa;background:transparent;">点击选择标签</span></div></div><div class="nl-btnrow"><button class="nl-btn ghost" id="nl-parse-close" style="font-size:12px!important;padding:6px 7px!important;min-height:30px!important;line-height:1.1!important;box-sizing:border-box!important;">关闭</button><button class="nl-btn" id="nl-save" style="font-size:12px!important;padding:6px 7px!important;min-height:30px!important;line-height:1.1!important;box-sizing:border-box!important;">保存到收藏库</button></div>\n</div>`;
+        const currentName = !t && !floatingImage ? (nlCurrentPresetName() || "").trim() : "";
+        const previewImage = floatingImage || (currentName && Object.values(_getNaiSettings()?.entries || {}).find(entry=>entry?.name?.trim()===currentName)?.thumb);
+        e.innerHTML = `\n<div class="nl-drop" id="nl-drop" style="${t?"display:none;":""}">点击或拖入 NovelAI / SD 图片解析提示词</div>\n<input type="file" id="nl-file" accept="image/*" style="display:none;">\n<div class="nl-drop" id="nl-directimport" style="margin-top:10px;${t?"display:none;":""}">直接导入（手动填写）</div>\n<div class="nl-field" id="nl-floating-settings" style="margin-top:10px;border:1px solid rgba(120,140,160,.25);border-radius:10px;padding:10px;background:rgba(255,255,255,.5);${t?"display:none;":""}"><style>
+#nl-floating-settings .nl-ball-row{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:13px;line-height:1.5}
+#nl-floating-settings label{display:flex!important;flex-direction:row!important;align-items:center;gap:7px;cursor:pointer;margin:0}
+#nl-floating-settings label input{margin:0;flex:none}
+#nl-floating-settings .nl-ball-tools{display:grid;grid-template-columns:36px repeat(2,minmax(0,1fr));align-items:center;gap:8px;margin-top:12px}
+#nl-floating-settings .nl-ball-tools button{font-size:12px!important;min-width:0;padding:6px 4px!important;min-height:34px!important;white-space:normal}
+#nl-floating-preview{width:36px;height:36px;border-radius:50%;overflow:hidden;display:grid;place-items:center;background:rgba(120,140,160,.12);font-size:10px}
+#nl-floating-settings .nl-ball-row{flex-wrap:wrap}
+#nl-floating-settings .nl-ball-switches{display:flex;align-items:center;gap:14px;margin-left:auto;white-space:nowrap}
+</style><div class="nl-ball-row"><strong>悬浮球</strong><label><input type="checkbox" aria-label="开启悬浮球" id="nl-floating-toggle"${nlGetFloatingEnabled()?" checked":""}>开启</label></div>
+<div class="nl-ball-tools"><div id="nl-floating-preview">${previewImage?`<img src="${k(previewImage)}" style="width:100%;height:100%;object-fit:cover;">`:'当前'}</div><button class="nl-btn ghost" id="nl-floating-image-pick">选择图片</button><button class="nl-btn ghost" id="nl-floating-image-reset"${floatingImage?'':' disabled'}>恢复预设图</button><input type="file" id="nl-floating-image-file" accept="image/*" style="display:none;"></div></div>\n<div class="nl-field" id="nl-settings-nai-params" style="margin-top:10px;border:1px solid rgba(120,140,160,.25);border-radius:10px;padding:10px;background:rgba(255,255,255,.5);${t?"display:none;":""}"><div style="font-size:13px;color:#566472;font-weight:600;margin-bottom:8px;">智绘姬参数</div><div style="display:flex;align-items:center;gap:6px;margin-bottom:8px;"><select class="nl-input" id="nl-set-param-group" style="flex:1 1 auto;min-width:0;margin:0;">${currentParamOptions || '<option value="">（暂无参数组）</option>'}</select><button class="nl-btn ghost nl-set-param-btn" data-pa="new" style="flex:0 0 auto;font-size:11px!important;padding:4px 6px!important;min-height:26px!important;line-height:1.1!important;">新建</button><button class="nl-btn ghost nl-set-param-btn" data-pa="rename" style="flex:0 0 auto;font-size:11px!important;padding:4px 6px!important;min-height:26px!important;line-height:1.1!important;">重命名</button><button class="nl-btn ghost nl-set-param-btn" data-pa="del" style="flex:0 0 auto;font-size:11px!important;padding:4px 6px!important;min-height:26px!important;line-height:1.1!important;">删组</button></div><div id="nl-set-param-fields" style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;">${nlRenderParamFieldInputs("nl-set-pf-", nlLiveParams(currentNaiParams))}</div></div>\n<div id="nl-result" style="${t?"":"display:none;"}"><div class="nl-field"><div class="nl-label"><span>来源：${t?k(t.source||""):""}</span></div>${t&&t.thumb?`<img src="${t.thumb}" class="nl-dimg" id="nl-parse-thumb" style="max-height:200px;margin-bottom:6px;cursor:pointer;" title="点击更换">`:'<div id="nl-parse-thumb" style="cursor:pointer;text-align:center;padding:16px;border:1px dashed rgba(120,140,160,.3);border-radius:10px;color:#8a97a4;font-size:13px;">点击上传预览图（可选）</div>'}<input type="file" id="nl-parse-thumbfile" accept="image/*" style="display:none;"></div><div class="nl-field"><div class="nl-label"><span>正面提示词</span><span class="nl-acts" style="display:inline-flex;align-items:center;gap:9px;"><span class="nl-copy" data-copy="pos" style="cursor:pointer;color:#7a8794;font-size:14px;line-height:1;" title="复制">⧉</span><span class="nl-expand" data-exp="pos" style="cursor:pointer;color:#7a8794;font-size:18px;line-height:1;" title="展开">⤢</span></span></div><textarea class="nl-ta" id="nl-pos">${t?k(t.positive||""):""}</textarea></div><div class="nl-field"><div class="nl-label"><span>负面提示词</span><span class="nl-acts" style="display:inline-flex;align-items:center;gap:9px;"><span class="nl-copy" data-copy="neg" style="cursor:pointer;color:#7a8794;font-size:14px;line-height:1;" title="复制">⧉</span><span class="nl-expand" data-exp="neg" style="cursor:pointer;color:#7a8794;font-size:18px;line-height:1;" title="展开">⤢</span></span></div><textarea class="nl-ta" id="nl-neg">${t?k(t.negative||""):""}</textarea></div><div class="nl-field"><div class="nl-label"><span>命名</span></div><input class="nl-input" id="nl-name" placeholder="给这组提示词起个名字，例如：清冷古风少女"></div><div class="nl-field"><div class="nl-label"><span>预设标签</span></div><div class="nl-tags" id="nl-parse-tags" style="cursor:pointer;min-height:32px;padding:6px;border:1px solid rgba(120,140,160,.25);border-radius:10px;background:rgba(255,255,255,.7);"><span class="nl-tag" style="color:#8a97a4;border:1px dashed #aaa;background:transparent;">点击选择标签</span></div></div><div class="nl-btnrow"><button class="nl-btn ghost" id="nl-parse-close" style="font-size:12px!important;padding:6px 7px!important;min-height:30px!important;line-height:1.1!important;box-sizing:border-box!important;">关闭</button><button class="nl-btn" id="nl-save" style="font-size:12px!important;padding:6px 7px!important;min-height:30px!important;line-height:1.1!important;box-sizing:border-box!important;">保存到收藏库</button></div>\n</div>`;
         if (t) {
             var parsedOptionsHtml = nlParsedOptionHtml(t), nameField = e.querySelector("#nl-name");
             parsedOptionsHtml && nameField && nameField.closest(".nl-field").insertAdjacentHTML("beforebegin", parsedOptionsHtml);
-            e.querySelectorAll(".nl-parsed-param").forEach(function(input){ input.addEventListener("change", function(){ t.selectedParamKeys = Array.from(e.querySelectorAll(".nl-parsed-param:checked")).map(function(x){ return x.getAttribute("data-param") }) }) });
+            e.querySelectorAll(".nl-parsed-param").forEach(function(input){ input.addEventListener("change", function(){ nlRememberParsed(input.dataset.param,input.checked); t.selectedParamKeys = Array.from(e.querySelectorAll(".nl-parsed-param:checked")).map(function(x){ return x.getAttribute("data-param") }) }) });
             var parsedVibeMaster = e.querySelector(".nl-parsed-vibe-master");
-            parsedVibeMaster && parsedVibeMaster.addEventListener("change", function(){ t.selectedVibeIndexes = parsedVibeMaster.checked ? (t.parsedVibes || []).map(function(_,i){ return i }) : [] })
+            parsedVibeMaster && parsedVibeMaster.addEventListener("change", function(){ nlRememberParsed("vibe",parsedVibeMaster.checked); t.selectedVibeIndexes = parsedVibeMaster.checked ? (t.parsedVibes || []).map(function(_,i){ return i }) : [] })
         }
         if (!t) {
             var floatingSettings = e.querySelector("#nl-floating-settings"), resultBox = e.querySelector("#nl-result");
@@ -5041,17 +5060,18 @@ const nlScenes=(() => {
     if(chatRef!==context()?.chatId||!root?.isConnected||items.some(x=>!root.contains(x.node)||!currentText.includes(x.text.replace(/\s/g,'')))){cancel();return notify('聊天内容已变化，请重新选段')}
     if(opts().roles!==false)matchRoles();
     const names=Array.from(roles.querySelectorAll('input:checked'),x=>x.value+(x.dataset.appearance?'（'+x.dataset.appearance+'）':''));
+    const bonus=sceneBonus(config(),root.textContent||"");
     const demand=[
       opts().continuity===false?'':'根据所选场景之前的正文延续每个人最近明确的穿搭和配饰，换装或摘下后按新的状态描绘，不要把后续造型提前。',
       config().defaultImageDemand||'',
-      '本次按下列 '+groups.length+' 组场景配图，每组只生成一张。按编号在同一个 <images> 中输出 '+groups.length+' 个独立 <image>，每组沿用当前预设的定位和标签格式。组内各段共同描述同一场景，综合环境、人物和动作，选择一个最有代表性的瞬间，画成单幅画面。不要按段拆图、拼图、分格或合并不同组。每张用该组最后一段的原文定位，插在该段之后。',
+      '本次按下列 '+groups.length+' 组场景配图，每组只生成一张。按编号在同一个 <images> 中输出 '+(groups.length+Number(bonus))+' 个独立 <image>，每组沿用当前预设的定位和标签格式。组内各段共同描述同一场景，综合环境、人物和动作，选择一个最有代表性的瞬间，画成单幅画面。不要按段拆图、拼图、分格或合并不同组。每张正文图用该组最后一段的原文定位，插在该段之后。',
       '根据整楼正文、上下文、世界书和角色资料辨认代词。每张图都完整重复该人物的固定外貌标签，发色、瞳色、发型和特征保持一致，禁止因光照改变固有颜色。仅描绘该组所选瞬间的在场人物。',
       names.length?'以下是人物身份参考，仅在出场时使用其角色资料：'+names.join('、'):'',
       traits.value.trim()?'本次固定外貌：'+traits.value.trim():'',
       ...groups.map((group,i)=>'【第'+(i+1)+'张 · 共'+group.length+'段 · 合成一幅】\n'+group.map(it=>it.text).join('\n\n')+'\n【第'+(i+1)+'张结束】')
     ].filter(Boolean).join('\n\n');
     busy=true;
-    try {if(await send(root,demand,items[0].x,items[0].y)){if(opts().exit===false&&active){expanded=false;prepare()}else cancel()}}
+    try {if(await send(root,demand,items[0].x,items[0].y,bonus)){if(opts().exit===false&&active){expanded=false;prepare()}else cancel()}}
     catch(err){notify('未能打开智绘姬，请检查点击触发设置')}
     finally{busy=false;if(active)showPicker()}
   };
@@ -5095,17 +5115,16 @@ const nlScenes=(() => {
 
   function renderOptions(anchor){
     if(!anchor)return;
-    const quick=make('label','单击悬浮球展开快捷菜单'),check=make('input','');
-    const floating=anchor.querySelector('#nl-floating-toggle').closest('label');
+    const quick=make('label','快捷菜单'),check=make('input','');
+    quick.title='单击悬浮球展开快捷菜单';
+    const enabled=anchor.querySelector('#nl-floating-toggle').closest('label');
     const switches=make('div','');
-    switches.style.cssText='display:flex;align-items:center;flex-wrap:wrap;gap:6px 16px;justify-content:flex-end;margin-left:auto';
-    floating.parentElement.style.flexWrap='wrap';
-    floating.before(switches);
-    quick.style.cssText=floating.style.cssText;
-    quick.style.cursor=floating.style.cursor='pointer';
+    switches.className='nl-ball-switches';
+    enabled.before(switches);
     check.id='nl-quick-toggle';check.type='checkbox';check.checked=opts().quick===true;
     check.onchange=()=>{saveOption('quick',check.checked);dismiss()};
-    quick.prepend(check);switches.append(floating,quick);
+    check.setAttribute('aria-label',quick.title);
+    quick.prepend(check);switches.append(enabled,quick);
     if(!available())return;
     const section=make('section','');section.id='nl-sc-options';
     const details=make('details',''),title=make('summary','段落配图');
@@ -5338,7 +5357,24 @@ const nlScenes=(() => {
   }
   const menu=()=>doc.querySelector('.st-chatu8-click-trigger-bubble');
   // 智绘姬 also splits multiple regex: entries inside a single image block.
-  function limitSceneReply(raw,targets){
+  function sceneBonus(st,body){
+    const profiles=st.test_context_profiles||{};
+    const key=st.llm_request_type_configs?.image_gen?.context_profile||'默认';
+    const entries=(profiles[key]||Object.values(profiles)[0])?.entries;
+    if(!Array.isArray(entries))return false;
+    const hit=words=>String(words||'').split(',').some(w=>w.trim()&&body.includes(w.trim()));
+    return entries.some(entry=>{
+      if(!entry?.enabled||typeof entry.content!=='string')return false;
+      if(entry.triggerMode==='trigger'&&(!hit(entry.triggerWords)||(entry.andTriggerWords?.trim()&&!hit(entry.andTriggerWords))))return false;
+      const rule=entry.content.replace(/\{\{\/\/[\s\S]*?\}\}|<!--[\s\S]*?-->|\/\*[\s\S]*?\*\//g,'');
+      return rule.split(/[。！？；\n]/).some(line=>
+        !/禁止|不要|不得|无需|不需要|不再|不生成|不额外|不追加|取消|可选|示例/.test(line)&&
+        /彩蛋|小剧场/.test(line)&&/额外|追加|独立计算|另加/.test(line)&&
+        /生成|绘制|添加|追加/.test(line)&&/(?:1|一)\s*(?:张|幅|个|页)/.test(line));
+    });
+  }
+
+  function limitSceneReply(raw,targets,bonus=false){
     if(typeof raw!=='string'||!targets.length)return raw;
     const think='(?:think(?:ing)?|motion_trajectory|video_asset_think|Tag_think|pipeline_trace|latent_analysis)';
     const clean=raw.replace(new RegExp('<'+think+'\\b[^>]*>[\\s\\S]*?</'+think+'>','gi'),'')
@@ -5366,12 +5402,15 @@ const nlScenes=(() => {
       const index=pool.findIndex(e=>key.includes(e.anchor)||key&&e.anchor.includes(key));
       return index<0?null:pool.splice(index,1)[0];
     });
+    // The extra image comes last, even when it shares the last scene's anchor.
+    const extra=bonus&&pool.length>chosen.filter(e=>!e).length?pool.pop():null;
     const kept=chosen.map(e=>e||pool.shift()).filter(Boolean);
+    if(extra)kept.push(extra);
     return '<images>\n'+kept.map(e=>'<image>\n'+e.text+'\n</image>').join('\n')+'\n</images>';
   }
 
   // Scope the response filter and temporary locks to this request, floor and swipe.
-  function protectExisting(root,marker,targets){
+  function protectExisting(root,marker,targets,bonus=false){
     const ctx=context(),events=ctx?.eventSource,chatId=ctx?.chatId;
     const floor=Number(root.closest('.mes[mesid]')?.getAttribute('mesid'));
     const msg=ctx?.chat?.[floor],swipe=msg?.swipe_id??0;
@@ -5414,7 +5453,7 @@ const nlScenes=(() => {
     function response(data){
       if(!ids.delete(data?.id))return;
       if(!data.success||data.testMode)return dispose();
-      data.result=limitSceneReply(data.result,targets);
+      data.result=limitSceneReply(data.result,targets,bonus);
       if(!same())return dispose();
       if(opts().preserve===false)return awaitRetry();
       if(undo)return;
@@ -5461,7 +5500,7 @@ const nlScenes=(() => {
     return dispose;
   }
 
-  async function send(root,text,x,y){
+  async function send(root,text,x,y,bonus){
     const st=w.SillyTavern?.getContext()?.extensionSettings?.['st-chatu8'];
     if(!st)return notify('请先启用智绘姬');
     if(menu()||doc.querySelector('.st-chatu8-popup-textarea'))return notify('请先关闭智绘姬弹窗');
@@ -5492,8 +5531,10 @@ const nlScenes=(() => {
     if(!button)return notify('请开启智绘姬的点击触发，等待 3 秒再选段');
     // 智绘姬 3.2.6 在首次 await 之前读取本次需求。
     const marker='【选段任务 '+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,9)+'】';
-    const discard=protectExisting(root,marker,groups.map(g=>g[g.length-1].text));
-    text+='\n\n'+marker+' 仅按上述分组输出，共 '+groups.length+' 张，每组只写一条定位，不输出任务编号。';
+    const discard=protectExisting(root,marker,groups.map(g=>g[g.length-1].text),bonus);
+    text+='\n\n'+marker+(bonus
+      ? ' 正文按上述分组各输出一张，每组一条定位。另按当前预设的彩蛋或独立小剧场规则，围绕所选剧情在同一 <images> 末尾追加一个独立 <image>，用正文最后一句定位。彩蛋不占正文名额，构图遵循预设。共 '+(groups.length+1)+' 张，不输出任务编号。'
+      : ' 仅按上述分组输出，共 '+groups.length+' 张，每组只写一条定位，不输出任务编号。');
     try{temp('defaultImageDemand',()=>temp('imageGenDemandEnabled',()=>button.click(),false),text)}
     catch(error){discard();throw error}
     try{trail.submit(root,groups)}catch{notify("段落记录未能保存")}
