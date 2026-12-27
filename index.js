@@ -3,7 +3,7 @@
    弹窗内检查是否最新、显示更新内容、可选更新。不会自动检测。 */
 (function() {
     "use strict";
-    var LOCAL_VERSION = "1.7.3";
+    var LOCAL_VERSION = "1.8.0";
     var EXT_NAME = "/nai-preset-switcher"; // 扩展文件夹名，服务端会补全为 third-party/<name>
     var PANEL_ID = "nai-lib-panel-v2";
     var BAR_ID = "nai-update-bar";
@@ -494,6 +494,7 @@
         try {await I.put(next)}
         catch(err){if(next.originalKey!==old)await nlDiscardOriginal(next.originalKey);throw err}
         if(old!==next.originalKey)await nlDiscardOriginal(old);
+        return next;
     }
     function nlOriginalToggle(container,parsed){
         const settings=_getNaiSettings() || {};
@@ -2022,8 +2023,46 @@
         }
     }
 
-    async function nlExportGalleryPackage() {
-        var entries = await I.all(),
+    function nlBlobDataUrl(blob){
+        return new Promise((resolve,reject)=>{
+            const reader=new FileReader();
+            reader.onload=()=>resolve(reader.result);
+            reader.onerror=()=>reject(reader.error);
+            reader.readAsDataURL(blob);
+        });
+    }
+    // Only read images referenced by the switcher and saved in the account.
+    async function nlAccountVibeImages(pkg){
+        const refs=new Set(pkg.vibes.map(v=>v.image_id));
+        for(const g of pkg.vibe_groups){refs.add(g.image_id);refs.add(g.cover_image_id)}
+        const storage=_getChatu8ServerStorage()||{},images=[];
+        for(const id of refs){
+            if(!id||!Object.hasOwn(storage,id))continue;
+            const saved=storage[id];
+            if(!saved||saved.type==="text")continue;
+            let data=saved.data;
+            if(!data&&saved.path){
+                const url=new URL(saved.path,document.baseURI);
+                if(url.origin!==location.origin||!/^https?:$/.test(url.protocol))continue;
+                const res=await fetch(url,{mode:"same-origin",redirect:"error"});
+                if(!res.ok)throw Error("无法读取酒馆中的 Vibe 图片，请检查文件后重试");
+                data=await nlBlobDataUrl(await res.blob());
+            }
+            if(data&&/^data:image\//i.test(data))images.push({id,data});
+        }
+        return images;
+    }
+    // Older test packages may contain original files. New exports never read browser originals.
+    function nlRestoreFile(item){
+        const type=/^image\/(png|jpe?g|gif|webp|avif|bmp|jfif)$/i.test(item.type)?item.type:"application/octet-stream";
+        const bytes=Uint8Array.fromBase64?Uint8Array.fromBase64(item.base64):Uint8Array.from(atob(item.base64),c=>c.charCodeAt(0));
+        if(!bytes.length)throw Error("迁移包内的原图为空");
+        return new File([bytes],item.name||"original",{type,lastModified:item.modified||Date.now()});
+    }
+    async function nlExportGalleryPackage(cloud=false) {
+        const savedEntries=_getNaiSettings()?.entries;
+        var entries = savedEntries && typeof savedEntries==="object" ? Object.values(savedEntries) :
+                (await I.all()).map(({thumb,originalFile,...entry})=>entry),
             st = W() || {},
             vibePresets = st.vibePresets || {},
             vibeGroups = st.vibeGroups || {},
@@ -2033,7 +2072,21 @@
             var vp = vibePresets[name];
             if (!vp || !vp.vibeDataId) continue;
             var stored = null;
-            try { stored = await D(vp.vibeDataId) } catch (e) {}
+            const saved=st.configImageStorage?.[vp.vibeDataId];
+            try {
+                stored=saved?.data?saved:await D(vp.vibeDataId);
+                if(!saved?.data&&!saved?.path&&stored?.data){
+                    // Old browser-only Vibe caches may embed an image in the text payload.
+                    if(/^data:image\//i.test(stored.data))stored=null;
+                    else if(typeof stored.data==="string"&&stored.data.trimStart().startsWith("{")){
+                        const data=JSON.parse(stored.data);
+                        if(Object.hasOwn(data,"image")){
+                            delete data.image;
+                            stored={...stored,data:JSON.stringify(data)};
+                        }
+                    }
+                }
+            } catch (e) {stored=null}
             if (!stored || !stored.data) missingVibeIds[vp.vibeDataId] = true;
             vibeMap[vp.vibeDataId] = {
                 id: vp.vibeDataId,
@@ -2103,6 +2156,8 @@
                     var group = vibeGroups[name] || {};
                     return {
                         id: "vibe_group_" + name,
+                        image_id: group.imageId || null,
+                        cover_image_id: group.coverImageId || null,
                         name: name,
                         vibes: (Array.isArray(group.vibes) ? group.vibes : []).map(function(slot) {
                             return {
@@ -2114,7 +2169,7 @@
                 }),
                 generated_placeholder_ids: standalone,
                 missing_vibe_ids: Object.keys(missingVibeIds),
-                switcher_entries: entries.map(({originalKey,...entry})=>entry),
+                switcher_entries: entries.map(({originalKey,originalFile,...entry})=>entry),
                 switcher_settings: (function() {
                     var ns = _getNaiSettings() || {};
                     return {
@@ -2131,6 +2186,15 @@
                 })(),
                 import_notes: ["images.data_url 为离线导入图片内容", "image_id、prompt_id、collection_id 和 vibe_data_id 用于保持引用关系"]
             };
+        const extras={trail:await nlScenes.trail.backupRows(),vibe_images:await nlAccountVibeImages(pkg)};
+        if (cloud) {
+            if (pkg.missing_vibe_ids.length) throw Error("部分 Vibe 数据缺失，请检查后重试或使用本地导出");
+            // The switcher imports these collections directly. Omit duplicate gallery representations.
+            const {format,version,exportedAt,switcher_entries,switcher_settings,vibes,vibe_groups}=pkg;
+            if (!extras.trail.length&&!switcher_settings.floatingBallImage&&!switcher_entries.length&&!vibes.length&&!vibe_groups.length&&!Object.keys(switcher_settings.paramGroups).length) throw Error("没有可上传的内容");
+            return nlCreateSingleFileZip("nai-transfer.json",JSON.stringify({format,version,exportedAt,switcher_entries,switcher_settings,vibes,vibe_groups,...extras}));
+        }
+        Object.assign(pkg,extras);
         var baseName = "nai-gallery-local-import-" + Date.now(),
             jsonFilename = baseName + ".json",
             filename = baseName + ".zip",
@@ -2139,6 +2203,208 @@
             saveText = "shared" === saveMode ? "已打开系统保存/分享面板" : "saved" === saveMode ? "文件已保存" : "已请求浏览器下载";
         E(saveText + "：" + filename + "；解压后包含 1 个 JSON 文件；包含 " + gallery.length + " 个收藏、" + Object.keys(vibeMap).length + " 个 Vibe" + (Object.keys(missingVibeIds).length ? "；有 " + Object.keys(missingVibeIds).length + " 个 Vibe 数据缺失" : ""), Object.keys(missingVibeIds).length ? "warning" : "success", 5000);
         return { filename: filename, count: gallery.length, vibeCount: Object.keys(vibeMap).length, saveMode: saveMode }
+    }
+
+    // Only ciphertext, a lookup digest and a temporary lease leave this browser.
+    const NL_RELAY = "https://nai-transfer.lucia-tteok.workers.dev";
+    // Keep only the most recent ticket in memory, never in synced settings.
+    let nlLastTicket=null, nlTransferBusy=false;
+    const NL_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    const nlHex = bytes => Array.from(bytes,b=>b.toString(16).padStart(2,"0")).join("");
+    const nlRandom = n => crypto.getRandomValues(new Uint8Array(n));
+    async function nlTicket(input) {
+        const code = input == null ? Array.from(nlRandom(26),b=>NL_ALPHABET[b&31]).join("")
+            : input.toUpperCase().replace(/[\s-]/g,"").replace(/O/g,"0").replace(/[IL]/g,"1");
+        if(code.length!==26 || [...code].some(c=>!NL_ALPHABET.includes(c)))throw Error("请输入完整的 26 位取件码");
+        const digest = async purpose => crypto.subtle.digest("SHA-256",new TextEncoder().encode("nai-v1/"+purpose+"/"+code));
+        const id = nlHex(new Uint8Array(await digest("lookup")));
+        const key = await crypto.subtle.importKey("raw",await digest("key"),"AES-GCM",false,["encrypt","decrypt"]);
+        return {code,id,key,lease:nlHex(nlRandom(16))};
+    }
+    async function nlRelayRequest(op,ticket,body) {
+        const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),180000);
+        try {
+            const res=await fetch(NL_RELAY+"/"+op,{method:"POST",body,credentials:"omit",referrerPolicy:"no-referrer",
+                redirect:"error",cache:"no-store",signal:controller.signal,
+                headers:{"Content-Type":"application/octet-stream","X-Transfer":ticket.id,"X-Lease":ticket.lease}});
+            if(!res.ok)throw Error(({404:"取件码有误，或文件已取走、过期或删除",409:"另一台设备正在取件，请稍后重试",
+                413:"文件超过 50 MB，请用本地导出",429:"该 IP 今天已上传 3 次，北京时间零点重置",507:"中转空间已满，请稍后重试"})[res.status]||"中转服务暂不可用");
+            return op==="get" ? new Uint8Array(await res.arrayBuffer()) : Number(res.headers.get("X-Expires"));
+        }catch(err){
+            if(err instanceof TypeError || err.name==="AbortError")throw Error("未能连接中转服务，请检查网络后重试");
+            throw err;
+        }finally{clearTimeout(timeout)}
+    }
+    function nlMountTransfer(panel) {
+        const actions=panel.querySelector("#nl-transfer-actions");
+        if(!actions)return;
+        const fileInput=panel.querySelector("#nl-package-file");
+        const chooser=s.createElement("div");
+        chooser.id="nl-transfer-choices";
+        chooser.style.cssText="grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;display:none";
+        chooser.innerHTML='<button type="button" class="nl-btn ghost" data-local></button><button type="button" class="nl-btn ghost" data-cloud></button>';
+        const local=chooser.querySelector("[data-local]"),cloud=chooser.querySelector("[data-cloud]");
+        const triggers=[...actions.querySelectorAll("button")];
+        const box=s.createElement("div");
+        box.style.cssText="font-size:13px;line-height:1.65";
+        box.hidden=true;
+        box.innerHTML='<div data-tip></div><input class="nl-input" style="margin:8px 0;font-size:16px;width:100%;box-sizing:border-box" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="粘贴取件码" aria-label="取件码" maxlength="56"><div class="nl-btnrow"><button type="button" class="nl-btn" data-main></button><button type="button" class="nl-btn ghost" data-extra></button><button type="button" class="nl-btn ghost" data-close>收起</button></div><div role="status" style="overflow-wrap:anywhere"></div>';
+        const dialog=s.createElement("dialog");
+        dialog.id="nl-transfer-dialog";
+        dialog.setAttribute("aria-labelledby","nl-transfer-heading");
+        dialog.innerHTML=`<style>
+            #nl-transfer-dialog{position:fixed;inset:0;margin:auto;width:min(360px,91vw);height:fit-content;max-height:85dvh;overflow:auto;box-sizing:border-box;padding:0;border:1px solid #8393aa40;border-radius:20px;background:#fcfdff;color:#344458;box-shadow:0 16px 60px #10233730;text-shadow:none}
+            #nl-transfer-dialog::backdrop{background:#14233955;backdrop-filter:blur(3px)}
+            .nl-dark #nl-transfer-dialog{background:#222c39;color:#edf3fc}
+            #nl-transfer-dialog [hidden],#nl-transfer-dialog:not([open]){display:none!important}
+            #nl-transfer-dialog button{min-height:42px;min-width:0;cursor:pointer}
+            #nl-transfer-dialog [data-dismiss]{display:block;width:100%;border:0;box-shadow:none;background:transparent;color:inherit;font-size:14px;margin-top:10px}
+            #nl-transfer-dialog .nl-btnrow{flex-wrap:wrap;gap:8px}
+            #nl-transfer-dialog [role=status]:not(:empty){margin-top:10px}
+        </style><div style="padding:22px 20px 10px">
+          <div id="nl-transfer-heading" style="font-size:17px;font-weight:600;text-align:center;margin-bottom:18px"></div>
+          <button type="button" data-dismiss>取消</button>
+        </div>`;
+        const heading=dialog.querySelector("#nl-transfer-heading"),dismiss=dialog.querySelector("[data-dismiss]");
+        dismiss.before(chooser,box);
+        actions.parentElement.append(dialog);
+        const field=box.querySelector("input"),tip=box.querySelector("[data-tip]"),status=box.querySelector('[role="status"]');
+        const main=box.querySelector("[data-main]"),extra=box.querySelector("[data-extra]");
+        let last=null,mode="";
+        function show(next){
+            if(nlLastTicket?.expires<=Date.now())nlLastTicket=null;
+            last=nlLastTicket;
+            if(next==="code"&&!last)next="send";
+            mode=next;box.hidden=false;status.textContent="";
+            heading.textContent=({receive:"输入取件码",send:"云端导出",code:"取件码",done:"云端中转"})[next];
+            box.querySelector("[data-close]").hidden=next==="done";
+            dismiss.textContent=next==="done"||next==="code"?"关闭":"取消";
+            field.hidden=next==="send"||next==="done";
+            field.readOnly=next==="code";field.value=next==="code"?last.code:"";
+            extra.hidden=next!=="code"&&!(last&&next==="send");
+            extra.textContent=next==="code"?"提前销毁":"查看上次取件码";
+            main.hidden=next==="done";
+            main.textContent=next==="send"?"确认上传":next==="code"?"复制取件码":"取件并导入";
+            tip.textContent=next==="send"?"迁移包包含酒馆保存的图片和足迹（含聊天段落），不含仅保存在浏览器的图片。上传前会在本地加密。每个 IP 每天 3 次，单包 50 MB，最多保留 72 小时。"
+                :next==="code"?"请复制并妥善保存，离开页面后无法找回。有效至 "+new Date(last.expires).toLocaleString()
+                :next==="receive"?"仅使用可信来源的取件码。确认导入后自动删除云端文件，取消可重试。":"";
+            if(next==="receive")field.focus();
+        }
+        let current=null;
+        function choose(trigger){
+            current=trigger;
+            nlPendingExportFile=null;
+            local.removeAttribute("title");
+            box.hidden=true;
+            chooser.style.display=trigger?"grid":"none";
+            for(const b of triggers)b.setAttribute("aria-expanded",String(b===trigger));
+            if(!trigger){
+                field.value="";
+                if(dialog.open)dialog.close();
+                return;
+            }
+            const importing=trigger.id==="nl-package-import";
+            heading.textContent=importing?"选择导入方式":"选择导出方式";
+            dismiss.textContent="取消";
+            local.textContent=importing?"本地导入":"本地导出";
+            cloud.textContent=importing?"云端导入":"云端导出";
+            cloud.dataset.cloud=importing?"receive":"send";
+            if(!dialog.open)dialog.showModal();
+            local.focus();
+        }
+        const close=()=>{if(!nlTransferBusy&&!local.disabled)choose(null)};
+        dismiss.onclick=close;
+        dialog.oncancel=ev=>{ev.preventDefault();close()};
+        dialog.onclick=ev=>{if(ev.target===dialog)close()};
+        dialog.onkeydown=ev=>{
+            if(ev.key==="Escape"){ev.preventDefault();ev.stopPropagation();close()}
+            if(ev.key==="Enter"&&ev.target===field&&!ev.isComposing){ev.preventDefault();main.click()}
+        };
+        for(const b of triggers){
+            b.type="button";
+            b.setAttribute("aria-haspopup","dialog");
+            b.setAttribute("aria-controls",dialog.id);
+            b.setAttribute("aria-expanded","false");
+            b.onclick=()=>{
+                if(nlTransferBusy)return E("正在处理中，请稍候","info");
+                choose(current===b?null:b);
+            };
+        }
+        local.onclick=async()=>{
+            if(cloud.dataset.cloud==="receive"){
+                choose(null);
+                fileInput.click();
+                return;
+            }
+            for(const b of [...triggers,cloud,dismiss])b.disabled=true;
+            try{await nlRunGalleryExport(local)}
+            catch{} // nlRunGalleryExport displays the error.
+            finally{
+                for(const b of [...triggers,cloud,dismiss])b.disabled=false;
+                if(nlPendingExportFile)dismiss.textContent="完成";
+                else choose(null);
+            }
+        };
+        cloud.onclick=()=>{
+            chooser.style.display="none";
+            show(cloud.dataset.cloud);
+        };
+        const back=box.querySelector("[data-close]");
+        back.textContent="返回";
+        back.onclick=()=>choose(current);
+        async function run(fn){
+            if(nlTransferBusy)return;
+            if(!window.crypto?.subtle){status.textContent="云端中转需要 HTTPS 或 localhost，请使用安全地址打开酒馆";return}
+            nlTransferBusy=true;
+            const buttons=[...triggers,dismiss,...box.querySelectorAll("button")];
+            buttons.forEach(b=>b.disabled=true);
+            try{await fn()}catch(err){status.textContent=err.message||"操作失败，请重试"}
+            finally{nlTransferBusy=false;buttons.forEach(b=>b.disabled=false)}
+        }
+        extra.onclick=()=>run(async()=>{
+            if(mode==="send")return show("code");
+            if(!confirm("立即删除这个云端迁移包？"))return;
+            await nlRelayRequest("delete",await nlTicket(last.code));
+            nlLastTicket=null;show("done");status.textContent="云端文件已删除";
+        });
+        main.onclick=()=>{
+            if(mode==="code"){field.select();V(field.value);return}
+            run(async()=>{
+                if(mode==="send"){
+                    status.textContent="正在打包并加密…";
+                    const blob=await nlExportGalleryPackage(true);
+                    if(blob.size+28>50000000)throw Error("迁移包超过 50 MB，请用本地导出");
+                    const t=await nlTicket(),iv=nlRandom(12);
+                    const encrypted=await crypto.subtle.encrypt({name:"AES-GCM",iv},t.key,await blob.arrayBuffer());
+                    status.textContent="正在上传…";
+                    const expires=await nlRelayRequest("put",t,new Blob([iv,encrypted]));
+                    nlLastTicket={code:t.code,expires};show("code");
+                    if(!box.isConnected)E("上传成功，回到「上传云端」可查看上次取件码","success");
+                    return;
+                }
+                const t=await nlTicket(field.value);
+                status.textContent="正在取件并校验…";
+                let imported=false,received=false;
+                try{
+                    const packet=await nlRelayRequest("get",t);
+                    received=true;
+                    const data=await crypto.subtle.decrypt({name:"AES-GCM",iv:packet.slice(0,12)},t.key,packet.subarray(12))
+                        .catch(()=>{throw Error("文件校验失败，请重试")});
+                    const result=await nlImportGalleryPackage(new File([data],"nai-transfer.zip"));
+                    if(!result){status.textContent="已取消，文件仍保留在云端";return}
+                    imported=true;
+                }finally{
+                    if(received&&!imported)await nlRelayRequest("release",t).catch(()=>{});
+                }
+                show("done");status.textContent="已导入，正在清理云端文件…";
+                try{
+                    await nlRelayRequest("ack",t);
+                    if(nlLastTicket?.code===t.code)nlLastTicket=null;
+                    status.textContent="导入成功，云端文件已删除";
+                }catch{status.textContent="已导入，未能确认云端删除，请在上传端提前销毁或等待过期"}
+                await nlRenderRandomSettings(panel.querySelector("#nl-random-settings"));R(false);
+            });
+        };
     }
 
     async function nlReadGalleryImportFile(file) {
@@ -2174,11 +2440,29 @@
             groupCount = Array.isArray(pkg.vibe_groups) ? pkg.vibe_groups.length : 0,
             currentSt = W() || {}, vibeConflicts = (pkg.vibes || []).filter(function(vibe){ return vibe && currentSt.vibePresets && currentSt.vibePresets[vibe.name] }).length,
             groupConflicts = (pkg.vibe_groups || []).filter(function(group){ return group && currentSt.vibeGroups && currentSt.vibeGroups[group.name] }).length;
-        if (!confirm("将导入 " + sourceEntries.length + " 个画师串、" + vibeCount + " 个 Vibe、" + groupCount + " 个 Vibe 组。" + (conflicts || vibeConflicts || groupConflicts ? "\n同名内容将覆盖：画师串 " + conflicts + "、Vibe " + vibeConflicts + "、Vibe 组 " + groupConflicts + "。" : "") + "\n是否继续？")) return null;
+        const originals=new Map(),trail=pkg.trail??[];
+        if(!Array.isArray(trail)||!trail.every(nlScenes.trail.validBackup))throw Error("足迹格式不正确");
+        const ids=new Set(sourceEntries.map(e=>e.id));
+        for(const item of pkg.originals??[]){
+            if(!ids.has(item.id)||originals.has(item.id)||typeof item.base64!=="string")throw Error("原图数据不正确");
+            originals.set(item.id,item);
+        }
+        const images=pkg.vibe_images??[];
+        const refs=new Set((pkg.vibes||[]).map(v=>v.image_id));
+        for(const g of pkg.vibe_groups||[]){refs.add(g.image_id);refs.add(g.cover_image_id)}
+        if(!Array.isArray(images)||images.some(x=>!x?.id||typeof x.id!=="string"||!refs.has(x.id)||x.id in Object.prototype||typeof x.data!=="string"||!/^data:image\//i.test(x.data)))throw Error("Vibe 图片格式不正确");
+        const extraInfo=(originals.size?"、"+originals.size+" 张原图":"")+(trail.length?"、"+trail.length+" 条足迹数据（合并到当前账号并同步）":"");
+        if (!confirm("将导入 " + sourceEntries.length + " 个画师串、" + vibeCount + " 个 Vibe、" + groupCount + " 个 Vibe 组"+extraInfo+"。" + (conflicts || vibeConflicts || groupConflicts ? "\n同名内容将覆盖：画师串 " + conflicts + "、Vibe " + vibeConflicts + "、Vibe 组 " + groupConflicts + "。" : "") + "\n是否继续？")) return null;
         var st = W();
         if (!st && (vibeCount || groupCount)) throw new Error("未检测到智绘姬，无法恢复 Vibe 数据");
         if (st) {
             st.vibePresets || (st.vibePresets = {}), st.vibeGroups || (st.vibeGroups = {});
+            const storage=_getChatu8ServerStorage();
+            for(const image of images){
+                if(!storage)throw Error("无法保存 Vibe 图片");
+                if(!storage[image.id]?.path)storage[image.id]={data:image.data,type:"image",date:Date.now()};
+                await A(image.id,image.data,true,"image");
+            }
             for (var vibe of pkg.vibes || []) {
                 if (!vibe || !vibe.id) continue;
                 if (vibe.data) await A(vibe.id, vibe.data, !1, vibe.type || "text");
@@ -2187,11 +2471,11 @@
             }
             (pkg.vibe_groups || []).forEach(function(group) {
                 if (!group || !group.name) return;
-                st.vibeGroups[group.name] = { vibes: (group.vibes || []).map(function(slot) { return { vibeDataId: slot.vibe_data_id || slot.vibeDataId || "", strength: "number" == typeof slot.strength ? slot.strength : .6 } }).filter(function(slot) { return !!slot.vibeDataId }), coverImageId: null, createdAt: Date.now(), updatedAt: Date.now() }
+                st.vibeGroups[group.name] = { vibes: (group.vibes || []).map(function(slot) { return { vibeDataId: slot.vibe_data_id || slot.vibeDataId || "", strength: "number" == typeof slot.strength ? slot.strength : .6 } }).filter(function(slot) { return !!slot.vibeDataId }), imageId: group.image_id||null, coverImageId: group.cover_image_id||null, createdAt: Date.now(), updatedAt: Date.now() }
             });
             X()
         }
-        var importedEntryIdMap = {};
+        var importedEntryIdMap = Object.create(null);
         for (var ent of sourceEntries) {
             if (!ent || !(ent.name || "").trim()) continue;
             var originalEntryId = ent.id, existing = byName[(ent.name || "").trim()], restored = Object.assign({}, ent);
@@ -2200,9 +2484,14 @@
             restored.source = restored.source || "迁移导入";
             restored.createdAt = restored.createdAt || Date.now();
             delete restored.originalKey;
-            if(existing && existing.thumb===restored.thumb && existing.originalKey) restored.originalKey=existing.originalKey;
-            await I.put(restored);
-            if(existing && existing.originalKey && !restored.originalKey) await nlDiscardOriginal(existing.originalKey);
+            const original=originals.get(originalEntryId);
+            if(original){
+                restored=await nlSavePicture(restored,existing,nlRestoreFile(original),true);
+            }else{
+                if(existing && existing.thumb===restored.thumb && existing.originalKey) restored.originalKey=existing.originalKey;
+                await I.put(restored);
+                if(existing && existing.originalKey && !restored.originalKey) await nlDiscardOriginal(existing.originalKey);
+            }
             byName[restored.name.trim()] = restored;
             byId[restored.id] = restored;
             st && Y(restored.name, restored.positive || "", restored.negative || "")
@@ -2216,7 +2505,8 @@
             _saveNaiSettings()
         }
         await _repairMissingVibeThumbnails();
-        E("导入完成：" + sourceEntries.length + " 个画师串、" + vibeCount + " 个 Vibe、" + groupCount + " 个 Vibe 组", "success", 5000);
+        if(trail.length)await nlScenes.trail.restore(trail,importedEntryIdMap);
+        E("导入完成：" + sourceEntries.length + " 个画师串、" + vibeCount + " 个 Vibe、" + groupCount + " 个 Vibe 组"+extraInfo, "success", 5000);
         return { entries: sourceEntries.length, vibes: vibeCount, groups: groupCount }
     }
     async function z(e) {
@@ -2347,12 +2637,7 @@
             if (blob && blob.size<=128*1024) break;
         }
         if (!blob) throw new Error("无法生成预览图");
-        return new Promise((resolve,reject)=>{
-            const reader=new FileReader();
-            reader.onload=()=>resolve(reader.result);
-            reader.onerror=()=>reject(reader.error);
-            reader.readAsDataURL(blob);
-        });
+        return nlBlobDataUrl(blob);
     }
     async function C(e) {
         const t = URL.createObjectURL(e);
@@ -2731,17 +3016,18 @@
             var floatingSettings = e.querySelector("#nl-floating-settings"), resultBox = e.querySelector("#nl-result");
             floatingSettings && floatingSettings.insertAdjacentHTML("afterend", '<div class="nl-field" id="nl-random-settings" style="margin-top:10px;border:1px solid rgba(120,140,160,.25);border-radius:10px;padding:10px;background:rgba(255,255,255,.5);"></div>');
             resultBox && resultBox.insertAdjacentHTML("beforebegin", '<div id="nl-transfer-actions" style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px;"><button class="nl-btn ghost" id="nl-package-import" style="font-size:13px!important;padding:9px!important;">导入</button><button class="nl-btn" id="nl-package-export" style="font-size:13px!important;padding:9px!important;">导出</button></div><input type="file" id="nl-package-file" accept=".zip,.json,application/zip,application/json" style="display:none;">');
+            nlMountTransfer(e);
             nlScenes.renderOptions(floatingSettings);
             var packageImport = e.querySelector("#nl-package-import"), packageExport = e.querySelector("#nl-package-export"), packageFile = e.querySelector("#nl-package-file");
-            packageImport && packageFile && (packageImport.addEventListener("click", function(){ packageFile.click() }), packageFile.addEventListener("change", async function(ev) {
+            packageImport && packageFile && packageFile.addEventListener("change", async function(ev) {
                 var file = ev.target.files && ev.target.files[0];
                 if (!file) return;
                 packageImport.textContent = "正在导入...";
+                packageImport.disabled=packageExport.disabled=true;
                 try { var result = await nlImportGalleryPackage(file); result && (await nlRenderRandomSettings(e.querySelector("#nl-random-settings")), R(!1)) }
                 catch (err) { E("导入失败：" + (err && err.message || err), "error", 5000) }
-                finally { packageImport.textContent = "导入"; packageFile.value = "" }
-            }));
-            packageExport && packageExport.addEventListener("click", async function(){ try { await nlRunGalleryExport(packageExport) } catch (err) {} });
+                finally { packageImport.disabled=packageExport.disabled=false; packageImport.textContent = "导入"; packageFile.value = "" }
+            });
             nlRenderRandomSettings(e.querySelector("#nl-random-settings")).catch(function(err){ console.log("[NAI] 随机设置加载失败", err) })
         }
         const n = e.querySelector("#nl-parse-tags");
@@ -4546,7 +4832,6 @@ const nlScenes=(() => {
 #nai-scene-picker summary,#nai-scene-picker .row{color:var(--accent);width:100%;text-align:left;margin-top:5px;overflow-wrap:anywhere}
 #nai-scene-picker .roles{color:var(--muted);font-size:12px;margin-top:6px}
 #nai-scene-picker label{display:inline-flex;align-items:center;gap:4px;min-height:30px}
-#nai-scene-picker input[type=checkbox]{accent-color:#7564e9}
 #nai-scene-picker .traits{display:block;width:100%;background:var(--field);border:1px solid var(--line);color:var(--ink);border-radius:11px;padding:9px;font-family:inherit;line-height:1.2;font-size:16px;margin:8px 0}
 #nai-scene-picker .traits::placeholder{color:var(--muted);font-size:12px}
 #nai-scene-picker .tools{display:grid;grid-template-columns:1fr 1.45fr 1.4fr;gap:6px}
@@ -4606,7 +4891,6 @@ const nlScenes=(() => {
 #nai-scene-picker .tools button.primary:enabled{background:#225e50;color:white;border-radius:22px}
 #nai-scene-picker.dark .tools button.primary:enabled{background:#a4e2cc;color:#193f35}
 #nai-scene-picker .roles label{padding:3px 8px;background:var(--field);border-radius:7px}
-#nai-scene-picker .roles input{accent-color:#287663}
 
 `;
   force(bar,{position:'static',inset:'auto',transform:'none',translate:'none',margin:'9px 0',padding:'0',width:'100%','max-width':'600px','max-height':'none',height:'auto',overflow:'visible','flex-direction':'column','box-shadow':'none','backdrop-filter':'none',background:'transparent',border:'0','border-radius':'0'});
@@ -4802,7 +5086,6 @@ const nlScenes=(() => {
 #nl-sc-options details[open]>label:first-of-type{border-top:1px solid #8093a833;margin-top:4px}
 #nl-sc-options{position:relative;margin-top:10px;padding:8px 12px;border:1px solid #8093a844;border-radius:12px;font:13px/1.5 system-ui}
 #nl-sc-options label{display:flex;align-items:center;justify-content:space-between;min-height:36px;cursor:pointer}
-#nl-sc-options input[type=checkbox]{appearance:auto;width:17px;height:17px;accent-color:#7864d6}
 #nl-sc-options .palette{display:flex;gap:9px;flex-wrap:wrap;align-items:center;margin:9px 0}
 #nl-sc-options .palette button[data-color],#nl-sc-options input[type=color]{box-sizing:border-box;width:27px;height:27px;min-width:0;padding:0;border:1px solid #8898ab55;border-radius:50%;cursor:pointer}
 #nl-sc-options .palette button[aria-pressed=true]{outline:2px solid currentColor;outline-offset:2px}
@@ -5427,10 +5710,28 @@ const nlScenes=(() => {
       for(let i=0;i<bytes.length;i+=16384)bin+=String.fromCharCode(...bytes.subarray(i,i+16384));
       return w.btoa(bin);
     }
-    async function exchange(){
+    function validBackup(r){
+      if(!r||typeof r.id!=="string"||r.deleted)return false;
+      if(r.id.startsWith("count:"))return Number.isSafeInteger(r.count)&&r.count>0&&Number.isFinite(r.last);
+      if(!Number.isFinite(r.time))return false;
+      if(isStarId(r.id))return r.star===true&&typeof r.prompt?.positive==="string";
+      return !r.star&&r.id!=="local-device"&&!r.id.startsWith("migrated:")&&Array.isArray(r.lines)&&r.lines.every(x=>typeof x==="string");
+    }
+    async function backupRows(){
       await migrate();
-      const incoming=await remote();
-      if(closed)return;
+      const rows=(await store(s=>s.getAll(),false)).filter(r=>allowed(r)&&!r.deleted);
+      if(!rows.every(validBackup))throw Error("部分足迹格式异常，请检查足迹后重试");
+      return rows;
+    }
+    async function restore(rows,ids){
+      await migrate();
+      for(const r of rows){
+        if(r.presetId&&ids[r.presetId])r.presetId=ids[r.presetId];
+        if(r.style?.presetId&&ids[r.style.presetId])r.style.presetId=ids[r.style.presetId];
+      }
+      await mergeRows(rows,true);
+    }
+    async function mergeRows(incoming,push){
       let changed=false;
       await store(s=>{
         const q=s.getAll();
@@ -5444,8 +5745,14 @@ const nlScenes=(() => {
           }
           if(changed)prune(s);
         };
-      },true,false);
+      },true,push);
       if(changed){await syncStars();repaint()}
+    }
+    async function exchange(){
+      await migrate();
+      const incoming=await remote();
+      if(closed)return;
+      await mergeRows(incoming,false);
       const rows=(await store(s=>s.getAll(),false)).filter(allowed);
       if(closed)return;
       const prior=new Map(incoming.map(r=>[r.id,r]));
@@ -5975,7 +6282,7 @@ const nlScenes=(() => {
       if(tab==='scene')add(wrap,'small','保留最近 100 条段落记录','nt-note');
       panel.scrollTop=scroll;
     }
-    return {event,render,repaint,submit,failed,watchImages,sync};
+    return {event,render,repaint,submit,failed,watchImages,sync,backupRows,restore,validBackup};
   })();
 
 const trailStyle=make("style","#nai-scene-picker .tools button[aria-label^=\"收藏\"]{font-size:20px;color:var(--accent);padding:0}\n#nai-lib-panel-v2 .nt-wrap{--ink:#374a54;--dim:#617581;--accent:#2a695d;--soft:#e5f2ec;--paper:#ffffffa8;--edge:#85989638;color:var(--ink);max-width:780px;margin:auto;font:14px/1.65 system-ui;overflow-wrap:anywhere;text-shadow:none}\n#nai-lib-panel-v2.nl-dark .nt-wrap{--ink:#e6edec;--dim:#abbdbd;--accent:#b3e2ce;--soft:#294a40;--paper:#202c3399}\n.nt-wrap :is(.nt-nav,.nt-meta,.nt-actions,.nt-line){display:flex;align-items:center;gap:6px;flex-wrap:wrap}\n.nt-wrap .nt-nav{background:var(--paper);border-radius:14px;padding:4px;border:1px solid var(--edge)}\n.nt-wrap button{border:0;border-radius:10px;padding:6px 10px;background:transparent;color:var(--dim);font:inherit;font-size:13px;min-height:34px;cursor:pointer;text-shadow:none;box-shadow:none;margin:0}\n.nt-wrap .nt-nav button{flex:1;padding:7px 1px;font-weight:600;white-space:nowrap}\n.nt-wrap button:is(:hover,.nt-current,.nt-main){color:var(--accent);background:var(--soft)}\n.nt-wrap .nt-meta{margin:8px 0}\n.nt-wrap small{color:var(--dim);font-size:12px}\n.nt-wrap .nt-meta small,.nt-wrap .nt-line small,.nt-wrap .nt-remove{margin-left:auto}\n.nt-wrap .nt-card{background:var(--paper);border:1px solid var(--edge);padding:15px;margin-bottom:12px;border-radius:16px}\n.nt-wrap .nt-line b{color:var(--accent)}\n.nt-wrap .nt-copy{border-left:3px solid #96bcaf;padding:1px 12px;margin:13px 0}\n.nt-wrap summary{cursor:pointer;color:var(--dim);font-size:13px}\n.nt-wrap .nt-copy summary{color:var(--ink);font-size:14px;line-height:1.8}\n.nt-wrap details div{white-space:pre-wrap;max-height:30vh;overflow:auto;margin:6px 0}\n.nt-wrap .nt-copy[open] summary{font-size:0}\n.nt-wrap .nt-copy[open] summary:after{content:'收起原文 ▴';font-size:12px;color:var(--dim)}\n.nt-wrap .nt-strip{display:flex;gap:12px;overflow:auto;padding-top:10px;border-top:1px solid var(--edge);margin-top:9px;scroll-snap-type:x proximity}\n.nt-wrap .nt-strip .nt-piece{flex:0 0 min(220px,85%);scroll-snap-align:start}\n.nt-wrap .nt-strip .nt-wide{flex-basis:min(440px,100%)}\n.nt-wrap img{display:block;width:100%;height:205px;object-fit:contain;background:#84989c11;border-radius:9px;cursor:zoom-in;margin-bottom:7px}\n.nt-wrap .nt-wide img{height:auto;cursor:zoom-out}\n.nt-wrap .nt-piece b{font-size:13px}\n.nt-wrap .nt-strip .nt-piece:only-child{flex-basis:100%}\n.nt-wrap .nt-strip .nt-piece:only-child:not(.nt-wide) img{width:min(38%,172px);height:145px;float:left;margin:0 16px 0 0}\n.nt-wrap .nt-strip .nt-piece:only-child:not(.nt-wide) b{display:block;padding:9px 0}\n.nt-wrap .nt-strip .nt-piece:only-child:not(.nt-wide) details{overflow:hidden}\n.nt-wrap .nt-card>details:not(.nt-copy){margin:8px 0}\n.nt-wrap .nt-empty{display:flex;align-items:center;flex-direction:column;text-align:center;margin:20px auto;padding:44px 14px;color:var(--dim);gap:12px}\n.nt-wrap .nt-empty i{font-size:24px;color:var(--accent);background:var(--soft);padding:17px;border-radius:20px}\n.nt-wrap .nt-empty b{font-size:17px;color:var(--ink)}\n.nt-wrap .nt-note{display:block;text-align:center;margin:18px 0}\n\n#nai-scene-picker .tools>div button:first-child{font-size:13px!important;color:var(--accent);white-space:nowrap}\n#nai-scene-picker .tools>div button:last-child{background:none;border:0}\n@media(max-width:600px){\n#nai-lib-panel-v2 [data-view=\"trail\"]{padding:10px}\n.nt-wrap .nt-card{padding:11px}\n.nt-wrap .nt-actions{gap:2px}\n.nt-wrap button{padding:6px 8px;min-height:37px}\n.nt-wrap .nt-strip .nt-piece:only-child:not(.nt-wide) img{margin-right:9px;height:125px}\n.nt-wrap .nt-strip .nt-piece{flex-basis:70%}\n.nt-wrap .nt-strip .nt-wide{flex-basis:100%}\n.nt-wrap .nt-copy{margin:10px 0;padding-left:9px}\n}");trailStyle.textContent+=".nt-star-anchor,.nt-wrap .nt-piece{position:relative}\n.nt-wrap .nt-summary{display:flex;align-items:baseline;gap:14px;padding:16px 10px;color:var(--dim)}\n.nt-summary b{font-size:26px;color:var(--accent)}\n.nt-wrap .nt-rank{padding:13px 12px;border-top:1px solid var(--edge)}\n.nt-rank .nt-line span{font-size:12px;opacity:.6}\n.nt-rank strong{margin-left:auto;color:var(--accent)}\n.nt-meter{height:7px;border-radius:6px;background:var(--edge);margin:9px 0}\n.nt-meter>div{border-radius:inherit;height:100%;min-width:3px;background:#8bbcac}\n.nt-rank:nth-child(3n) .nt-meter>div{background:#94b8d6}\n.nt-rank:nth-child(3n+1) .nt-meter>div{background:#dfacc0}\n.nt-wrap .nt-piece details{padding-right:32px}\n.nt-wrap textarea{width:100%;height:108px;font-size:14px;background:var(--paper);color:var(--ink);border:1px solid var(--edge);border-radius:8px;padding:8px}\n.nt-wrap .nt-piece:has(details[open]) img{float:none!important}\n.nt-wrap .nt-piece .nt-image-star,#chat .st-chatu8-image-container button.nt-image-star{display:grid!important;place-items:center;position:absolute!important;top:6px;right:6px;z-index:4;width:36px;height:36px;min-height:36px;padding:0!important;border:none!important;border-radius:50%;background:#24313a9c!important;color:#ffe192!important;font:24px/1 system-ui;box-shadow:0 1px 5px #10263320;cursor:pointer;touch-action:manipulation;pointer-events:auto!important}\n.nt-wrap .nt-piece .nt-image-star[aria-pressed=true],#chat .st-chatu8-image-container button.nt-image-star[aria-pressed=true]{color:#ffcb38!important;background:#473918bf!important}\n.nt-wrap .nt-piece>b{padding-right:42px!important}\n.nt-wrap .nt-actions .nt-remove{color:#b16b75}\n.nt-wrap .nt-piece{min-height:48px}\n";trailStyle.textContent+=".nt-wrap .nt-brief{padding:9px 12px 5px;margin-bottom:7px}\n.nt-brief .nt-lines{font-size:13px;line-height:1.56;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden}\n.nt-wrap .nt-brief button{font-size:12px;min-height:32px;padding:4px 0}\n.nt-wrap .nt-brief .nt-actions{gap:12px}\n.nt-wrap .nt-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(30%,132px),1fr));gap:5px}\n.nt-wrap button.nt-tile{padding:0;aspect-ratio:3/4;width:100%;overflow:hidden;background:var(--soft);border-radius:9px;display:grid;place-items:center}\n.nt-wrap .nt-tile img{width:100%;height:100%;min-height:0;object-fit:cover;margin:0}\n.nt-wrap .nt-tile i{font-size:24px}\n.nt-wrap .nt-info{margin-top:10px}\n.nt-wrap .nt-info img{height:auto;max-height:40dvh;object-fit:contain;margin:0 auto 10px;cursor:auto}\n.nt-wrap .nt-info small{display:block;margin:6px 0}\n.nt-wrap .nt-gold{color:#ad7910;margin-left:auto}\n.nl-dark .nt-wrap .nt-gold{color:#ffcf61}\n";trailStyle.textContent+='.nt-wrap .nt-meta .nt-sync{font-size:11px;color:var(--accent);padding:3px 5px;order:2}.nt-wrap .nt-meta small{margin-left:auto}.nt-wrap .nt-meta{gap:2px}';doc.head.append(trailStyle);
