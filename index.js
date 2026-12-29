@@ -2882,7 +2882,7 @@ dialog.nl-question button:active{transform:translateY(1px)}
         for (var index of indexes) {
             var vibe = vibes[index];
             if (!vibe || !vibe.data) continue;
-            var id = S(), name = groupName + " · Vibe " + (index + 1), encodingKey = S(), data = { version: 1, encodings: {} };
+            var id = S(), name = groupName + " · Vibe " + (index + 1), encodingKey = S(), data = { identifier: "novelai-vibe-transfer", version: 1, id, encodings: {} };
             data.encodings[modelKey] = {};
             data.encodings[modelKey][encodingKey] = { encoding: vibe.data, params: { information_extracted: vibe.information } };
             const encoded=JSON.stringify(data);
