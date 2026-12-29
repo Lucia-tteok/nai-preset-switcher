@@ -1311,14 +1311,55 @@ dialog.nl-question button:active{transform:translateY(1px)}
         return t ? ("jpeg" === t[1].toLowerCase() ? "jpg" : t[1].toLowerCase()) : "png"
     }
 
+    // Normalize only recognizable transfers. A strength or a thumbnail cannot replace an encoding.
+    function nlVibeText(raw,id,stripImage=false){
+        try{
+            if(typeof raw==="string"&&raw.startsWith("data:"))raw=new TextDecoder().decode(Uint8Array.from(atob(raw.split(",")[1]),x=>x.charCodeAt(0)));
+            const v=typeof raw==="string"?JSON.parse(raw):structuredClone(raw);
+            if(v?.version!==1||!v.encodings||Array.isArray(v.encodings)||v.identifier!=null&&v.identifier!=="novelai-vibe-transfer")return "";
+            let usable=false;
+            for(const [key,set] of Object.entries(v.encodings)){
+                if(!set||typeof set!=="object")return "";
+                for(const [name,item] of Object.entries(set)){
+                    const data=item?.encoding?.data??item?.encoding;
+                    if(typeof data==="string"&&data.trim())usable=true;
+                    else delete set[name];
+                }
+                if(!Object.keys(set).length)delete v.encodings[key];
+            }
+            if(!usable)return "";
+            if(stripImage)delete v.image;
+            if(v.image&&typeof v.image!=="string")return "";
+            v.identifier="novelai-vibe-transfer";
+            if(!v.id||typeof v.id!=="string")v.id=id;
+            return JSON.stringify(v);
+        }catch{return ""}
+    }
+    function nlVibeIds(groups){
+        const ids=new Set();
+        for(const g of Object.values(groups||{}))for(const slot of g.vibes||[]){
+            const id=slot.vibeDataId||slot.vibe_data_id;
+            if(id)ids.add(id);
+        }
+        return ids;
+    }
+    async function nlReadVibePath(path){
+        const url=new URL(path,window.location.href);
+        if(url.origin!==window.location.origin)throw Error("无效的酒馆文件路径");
+        const response=await fetch(url,{cache:"no-store",mode:"same-origin",redirect:"error",signal:AbortSignal.timeout(20000)});
+        if(!response.ok)throw Error("无法读取 Vibe 文件");
+        return response.text();
+    }
     async function _mirrorVibeImage(e, t, n) {
         var r = _getChatu8ServerStorage();
         if (!r || !e || !t) return !1;
-        if (r[e] && r[e].path) return !0;
+        if(r[e]?.path){
+            try{if(n==="text"&&await nlReadVibePath(r[e].path)===t)return true}catch{}
+        }
         try {
-            var a = "text" === n, i = a ? _utf8ToBase64(t) : _stripDataUrl(t), o = a ? "png" : _getImageFormat(t), l = (a ? "vibe_" : "vibe_preview_") + e;
+            var a = "text" === n, i = a ? _utf8ToBase64(t) : _stripDataUrl(t), o = a ? "png" : _getImageFormat(t), l = (a ? "vibe_" : "vibe_preview_") + (r[e]?.path ? S() : e);
             r[e] = { path: await _uploadChatu8Config(e, i, o, l), date: Date.now() };
-            a && (r[e].type = "text");
+            if(a){r[e].type="text";if(nlVibeText(t,e)===t)r[e].checkedVibe=true}
             _saveNaiSettings();
             return !0
         } catch (a) {
@@ -1371,6 +1412,30 @@ dialog.nl-question button:active{transform:translateY(1px)}
         return ids
     }
 
+    let nlRecovery;
+    async function nlRecoverLocalVibes(server){
+        const st=W(),ids=nlVibeIds(st?.vibeGroups);
+        for(const v of Object.values(st?.vibePresets||{}))if(v.vibeDataId)ids.add(v.vibeDataId);
+        let restored=0;
+        for(const id of ids){
+            const registered=server[id];
+            if(registered?.path){
+                // Only inspect files created by the switcher before format verification.
+                if(registered.checkedVibe||!registered.path.endsWith("/vibe_"+id+".png"))continue;
+                let raw;
+                try{raw=await nlReadVibePath(registered.path)}catch{continue}
+                const valid=nlVibeText(raw,id);
+                if(!valid||registered!==server[id])continue;
+                if(valid===raw)registered.checkedVibe=true;
+                else if(await _mirrorVibeImage(id,valid,"text"))restored++;
+                continue;
+            }
+            const local=await D(id).catch(()=>null);
+            const text=nlVibeText(local?.data,id,true);
+            if(text&&!server[id]?.path&&await _mirrorVibeImage(id,text,"text"))restored++;
+        }
+        if(restored)E("已恢复或修复 "+restored+" 个 Vibe 到酒馆","success");
+    }
     async function _syncVibeImageMirror() {
         try {
             var server = _getChatu8ServerStorage();
@@ -1379,8 +1444,7 @@ dialog.nl-question button:active{transform:translateY(1px)}
                 var saved = server[sid];
                 if (saved && saved.data) {
                     A(sid, saved.data, !0).catch(function() {});
-                    await _mirrorVibeImage(sid, saved.data, saved.type || (0 === String(saved.data).indexOf("data:image/") ? "image" : "text"));
-                    server[sid] && server[sid].path && delete server[sid].data
+                    if(await _mirrorVibeImage(sid, saved.data, saved.type || (0 === String(saved.data).indexOf("data:image/") ? "image" : "text")))delete server[sid].data;
                 }
             }
             var ns = _getNaiSettings();
@@ -1393,8 +1457,7 @@ dialog.nl-question button:active{transform:translateY(1px)}
                 for (var mid of Object.keys(server)) {
                     var merged = server[mid];
                     if (merged && merged.data) {
-                        await _mirrorVibeImage(mid, merged.data, merged.type || (0 === String(merged.data).indexOf("data:image/") ? "image" : "text"));
-                        server[mid] && server[mid].path && delete server[mid].data
+                        if(await _mirrorVibeImage(mid, merged.data, merged.type || (0 === String(merged.data).indexOf("data:image/") ? "image" : "text")))delete server[mid].data;
                     }
                 }
             }
@@ -1418,12 +1481,14 @@ dialog.nl-question button:active{transform:translateY(1px)}
                     req.onerror = function() { resolve([]); };
                 });
                 for (var oldImg of oldVibeImages) {
-                    oldImg && oldImg.id && oldImg.data && refs[oldImg.id] && !server[oldImg.id] && (server[oldImg.id] = oldImg);
-                    oldImg && oldImg.id && oldImg.data && refs[oldImg.id] && await _mirrorVibeImage(oldImg.id, oldImg.data, oldImg.type || (0 === String(oldImg.data).indexOf("data:image/") ? "image" : "text"));
-                    oldImg && oldImg.id && server[oldImg.id] && server[oldImg.id].path && delete server[oldImg.id].data
+                    if(!oldImg?.id||!oldImg.data||!refs[oldImg.id]||server[oldImg.id]?.path)continue;
+                    const type=oldImg.type||(String(oldImg.data).startsWith("data:image/")?"image":"text");
+                    const data=type==="text"?nlVibeText(oldImg.data,oldImg.id,true):oldImg.data;
+                    if(data)await _mirrorVibeImage(oldImg.id,data,type);
                 }
                 ns.__vibeImagesMirrored = true;
             }
+            if(ns&&W())await (nlRecovery ||= nlRecoverLocalVibes(server));
             _saveNaiSettings()
         } catch (e) {}
     }
@@ -1507,8 +1572,9 @@ dialog.nl-question button:active{transform:translateY(1px)}
         var t = W(),
             n = re() || {};
         if (!t) return;
-        var r = !!(e && e.vibeEnabled),
-            a = r && e.vibeGroup && n[e.vibeGroup] ? e.vibeGroup : n["默认组"] ? "默认组" : Object.keys(n)[0] || "";
+        var r = !!(e?.vibeEnabled && e.vibeGroup && n[e.vibeGroup]?.vibes?.length),
+            a = r ? e.vibeGroup : "";
+        if(e?.vibeEnabled&&!r)E("绑定的 Vibe 组不存在或为空，本次不使用 Vibe","warning");
         t.enableVibeGroupTransfer = r && a ? "true" : "false";
         if (a) {
             if (r && e.vibeStrengths && n[a] && n[a].vibes) {
@@ -2107,37 +2173,27 @@ dialog.nl-question button:active{transform:translateY(1px)}
             st = W() || {},
             vibePresets = st.vibePresets || {},
             vibeGroups = st.vibeGroups || {},
-            vibeMap = {},
-            missingVibeIds = {};
-        for (var name of Object.keys(vibePresets)) {
-            var vp = vibePresets[name];
-            if (!vp || !vp.vibeDataId) continue;
-            var stored = null;
-            const saved=st.configImageStorage?.[vp.vibeDataId];
-            try {
-                stored=saved?.data?saved:await D(vp.vibeDataId);
-                if(!saved?.data&&!saved?.path&&stored?.data){
-                    // Old browser-only Vibe caches may embed an image in the text payload.
-                    if(/^data:image\//i.test(stored.data))stored=null;
-                    else if(typeof stored.data==="string"&&stored.data.trimStart().startsWith("{")){
-                        const data=JSON.parse(stored.data);
-                        if(Object.hasOwn(data,"image")){
-                            delete data.image;
-                            stored={...stored,data:JSON.stringify(data)};
-                        }
-                    }
-                }
-            } catch (e) {stored=null}
-            if (!stored || !stored.data) missingVibeIds[vp.vibeDataId] = true;
-            vibeMap[vp.vibeDataId] = {
+            vibeMap = Object.create(null),
+            missingVibeIds = Object.create(null);
+        const sources=Object.entries(vibePresets).filter(([,v])=>v?.vibeDataId);
+        const named=new Set(sources.map(([,v])=>v.vibeDataId));
+        for(const id of nlVibeIds(vibeGroups))if(!named.has(id))sources.push(["",{vibeDataId:id}]);
+        for (const [name,vp] of sources) {
+            const id=vp.vibeDataId,saved=st.configImageStorage?.[id];
+            let text=nlVibeText(saved?.data,id);
+            if(!text&&saved?.path)try{text=nlVibeText(await nlReadVibePath(saved.path),id)}catch{}
+            if(!text)text=nlVibeText((await D(id).catch(()=>null))?.data,id,true);
+            if(!text)missingVibeIds[id]=true;
+            vibeMap[id] = {
                 id: vp.vibeDataId,
                 name: name,
+                referenceOnly: !named.has(id),
                 model: vp.model || "",
                 strength: "number" == typeof vp.strength ? vp.strength : .6,
                 thumbnail: vp.thumbnail || "",
                 imageId: vp.imageId || null,
-                data: stored && stored.data || "",
-                type: stored && stored.type || "text"
+                data: text,
+                type: "text"
             }
         }
         var gallery = entries.map(function(ent) {
@@ -2191,7 +2247,7 @@ dialog.nl-question button:active{transform:translateY(1px)}
                 prompts: gallery.map(function(x) { return { id: x.prompt_id, collection_id: x.collection_id, title: x.title, category: ["本地导入"], positive_prompt: x.positive_prompt, negative_prompt: x.negative_prompt, params: x.params, vibe_refs: x.vibe_refs, vibe_group_id: x.vibe_group_id } }),
                 vibes: Object.keys(vibeMap).map(function(id) {
                     var v = vibeMap[id];
-                    return { id: v.id, name: v.name, model: v.model, strength: v.strength, image_id: v.imageId, thumbnail: v.thumbnail, data: v.data, type: v.type, missing: !v.data }
+                    return { id: v.id, name: v.name, referenceOnly:v.referenceOnly, model: v.model, strength: v.strength, image_id: v.imageId, thumbnail: v.thumbnail, data: v.data, type: v.type, missing: !v.data }
                 }),
                 vibe_groups: Object.keys(vibeGroups).map(function(name) {
                     var group = vibeGroups[name] || {};
@@ -2229,7 +2285,7 @@ dialog.nl-question button:active{transform:translateY(1px)}
             };
         const extras={trail:await nlScenes.trail.backupRows(),vibe_images:await nlAccountVibeImages(pkg)};
         if (cloud) {
-            if (pkg.missing_vibe_ids.length) throw Error("部分 Vibe 数据缺失，请检查后重试或使用本地导出");
+            if(pkg.missing_vibe_ids.length&&!await nlAsk({title:"部分 Vibe 无法读取",message:"有 "+pkg.missing_vibe_ids.length+" 个 Vibe 缺少有效数据，接收端会跳过无法恢复的分组。可改用原浏览器重新导出。",action:"继续导出"}))return null;
             // The switcher imports these collections directly. Omit duplicate gallery representations.
             const {format,version,exportedAt,switcher_entries,switcher_settings,vibes,vibe_groups}=pkg;
             if (!extras.trail.length&&!switcher_settings.floatingBallImage&&!switcher_entries.length&&!vibes.length&&!vibe_groups.length&&!Object.keys(switcher_settings.paramGroups).length) throw Error("没有可上传的内容");
@@ -2414,6 +2470,7 @@ dialog.nl-question button:active{transform:translateY(1px)}
                 if(mode==="send"){
                     status.textContent="正在打包并加密…";
                     const blob=await nlExportGalleryPackage(true);
+                    if(!blob){status.textContent="已取消上传";return}
                     if(blob.size+28>50000000)throw Error("迁移包超过 50 MB，请用本地导出");
                     const t=await nlTicket(),iv=nlRandom(12);
                     const encrypted=await crypto.subtle.encrypt({name:"AES-GCM",iv},t.key,await blob.arrayBuffer());
@@ -2425,7 +2482,7 @@ dialog.nl-question button:active{transform:translateY(1px)}
                 }
                 const t=await nlTicket(field.value);
                 status.textContent="正在取件并校验…";
-                let imported=false,received=false;
+                let imported=false,received=false,partial="";
                 try{
                     const packet=await nlRelayRequest("get",t);
                     received=true;
@@ -2433,6 +2490,7 @@ dialog.nl-question button:active{transform:translateY(1px)}
                         .catch(()=>{throw Error("文件校验失败，请重试")});
                     const result=await nlImportGalleryPackage(new File([data],"nai-transfer.zip"));
                     if(!result){status.textContent="已取消，文件仍保留在云端";return}
+                    partial=result.warning||"";
                     imported=true;
                 }finally{
                     if(received&&!imported)await nlRelayRequest("release",t).catch(()=>{});
@@ -2441,7 +2499,7 @@ dialog.nl-question button:active{transform:translateY(1px)}
                 try{
                     await nlRelayRequest("ack",t);
                     if(nlLastTicket?.code===t.code)nlLastTicket=null;
-                    status.textContent="导入成功，云端文件已删除";
+                    status.textContent=partial?"已导入可用内容，云端文件已删除。"+partial:"导入成功，云端文件已删除";
                 }catch{status.textContent="已导入，未能确认云端删除，请在上传端提前销毁或等待过期"}
                 await nlRenderRandomSettings(panel.querySelector("#nl-random-settings"));R(false);
             });
@@ -2481,6 +2539,29 @@ dialog.nl-question button:active{transform:translateY(1px)}
             groupCount = Array.isArray(pkg.vibe_groups) ? pkg.vibe_groups.length : 0,
             currentSt = W() || {}, vibeConflicts = (pkg.vibes || []).filter(function(vibe){ return vibe && currentSt.vibePresets && currentSt.vibePresets[vibe.name] }).length,
             groupConflicts = (pkg.vibe_groups || []).filter(function(group){ return group && currentSt.vibeGroups && currentSt.vibeGroups[group.name] }).length;
+        const ready=new Map(),missing=new Set(),skipGroups=new Set();
+        for(const v of pkg.vibes||[]){
+            if(!v?.id||typeof v.id!=="string"||v.id in Object.prototype)throw Error("Vibe 编号无效");
+            const text=nlVibeText(v.data,v.id);
+            if(text)ready.set(v.id,text);
+            else missing.add(v.id);
+        }
+        for(const id of nlVibeIds(pkg.vibe_groups))if(!ready.has(id))missing.add(id);
+        for(const id of missing){
+            const saved=currentSt.configImageStorage?.[id];
+            let text=nlVibeText(saved?.data,id);
+            if(!text&&saved?.path)try{text=nlVibeText(await nlReadVibePath(saved.path),id)}catch{}
+            if(!text)text=nlVibeText((await D(id).catch(()=>null))?.data,id,true);
+            if(text){ready.set(id,text);missing.delete(id)}
+        }
+        for(const g of pkg.vibe_groups||[])if((g.vibes||[]).some(slot=>!ready.has(slot.vibeDataId||slot.vibe_data_id)))skipGroups.add(g.name);
+        const validGroups=new Set((pkg.vibe_groups||[]).map(g=>g.name));
+        for(const e of sourceEntries)if(e.vibeEnabled&&(!e.vibeGroup||!validGroups.has(e.vibeGroup)&&!currentSt.vibeGroups?.[e.vibeGroup]))skipGroups.add(e.vibeGroup);
+        const skippedNames=[...skipGroups].filter(Boolean).slice(0,4).join("、");
+        const warning=missing.size||skipGroups.size?"\n将跳过 "+missing.size+" 个无效 Vibe 和 "+skipGroups.size+" 个无法恢复的分组。相关收藏保留原有绑定，新收藏不启用这些组。"+(skippedNames?"\n涉及分组："+skippedNames+(skipGroups.size>4?" 等":""):""):"";
+        vibeCount=(pkg.vibes||[]).filter(v=>ready.has(v.id)&&!v.referenceOnly).length;
+        groupCount=(pkg.vibe_groups||[]).filter(g=>!skipGroups.has(g.name)).length;
+        if(!sourceEntries.length&&!vibeCount&&!groupCount&&!pkg.trail?.length&&warning&&!pkg.switcher_settings)throw Error("没有可恢复的 Vibe 数据，请检查原始文件");
         const originals=new Map(),trail=pkg.trail??[];
         if(!Array.isArray(trail)||!trail.every(nlScenes.trail.validBackup))throw Error("足迹格式不正确");
         const ids=new Set(sourceEntries.map(e=>e.id));
@@ -2493,9 +2574,9 @@ dialog.nl-question button:active{transform:translateY(1px)}
         for(const g of pkg.vibe_groups||[]){refs.add(g.image_id);refs.add(g.cover_image_id)}
         if(!Array.isArray(images)||images.some(x=>!x?.id||typeof x.id!=="string"||!refs.has(x.id)||x.id in Object.prototype||typeof x.data!=="string"||!/^data:image\//i.test(x.data)))throw Error("Vibe 图片格式不正确");
         const extraInfo=(originals.size?"、"+originals.size+" 张原图":"")+(trail.length?"、"+trail.length+" 条足迹数据（合并到当前账号并同步）":"");
-        if (!await nlAsk({title:"确认导入",action:"导入",message:"将导入 " + sourceEntries.length + " 个画师串、" + vibeCount + " 个 Vibe、" + groupCount + " 个 Vibe 组"+extraInfo+"。" + (conflicts || vibeConflicts || groupConflicts ? "\n同名内容将覆盖：画师串 " + conflicts + "、Vibe " + vibeConflicts + "、Vibe 组 " + groupConflicts + "。" : "") + "\n是否继续？"})) return null;
+        if (!await nlAsk({title:"确认导入",action:"导入",message:"将导入 " + sourceEntries.length + " 个画师串、" + vibeCount + " 个 Vibe、" + groupCount + " 个 Vibe 组"+extraInfo+"。" + (conflicts || vibeConflicts || groupConflicts ? "\n同名内容将覆盖：画师串 " + conflicts + "、Vibe " + vibeConflicts + "、Vibe 组 " + groupConflicts + "。" : "") + warning + "\n是否继续？"})) return null;
         var st = W();
-        if (!st && (vibeCount || groupCount)) throw new Error("未检测到智绘姬，无法恢复 Vibe 数据");
+        if (!st && (ready.size || groupCount)) throw new Error("未检测到智绘姬，无法恢复 Vibe 数据");
         if (st) {
             st.vibePresets || (st.vibePresets = {}), st.vibeGroups || (st.vibeGroups = {});
             const storage=_getChatu8ServerStorage();
@@ -2504,14 +2585,14 @@ dialog.nl-question button:active{transform:translateY(1px)}
                 if(!storage[image.id]?.path)storage[image.id]={data:image.data,type:"image",date:Date.now()};
                 await A(image.id,image.data,true,"image");
             }
+            for(const [id,text] of ready)if(!await A(id,text,false,"text"))throw Error("Vibe 未能同步到酒馆，请检查存储空间后重试");
             for (var vibe of pkg.vibes || []) {
-                if (!vibe || !vibe.id) continue;
-                if (vibe.data && !await A(vibe.id, vibe.data, !1, vibe.type || "text")) throw Error("Vibe 未能同步到酒馆，请检查存储空间后重试");
+                if (!ready.has(vibe.id)||vibe.referenceOnly) continue;
                 var vibeName = vibe.name || "导入 Vibe " + vibe.id.slice(0, 8);
                 st.vibePresets[vibeName] = { vibeDataId: vibe.id, model: vibe.model || "", strength: "number" == typeof vibe.strength ? vibe.strength : .6, thumbnail: vibe.thumbnail || "", imageId: vibe.image_id || null }
             }
             (pkg.vibe_groups || []).forEach(function(group) {
-                if (!group || !group.name) return;
+                if (!group || !group.name || skipGroups.has(group.name)) return;
                 st.vibeGroups[group.name] = { vibes: (group.vibes || []).map(function(slot) { return { vibeDataId: slot.vibe_data_id || slot.vibeDataId || "", strength: "number" == typeof slot.strength ? slot.strength : .6 } }).filter(function(slot) { return !!slot.vibeDataId }), imageId: group.image_id||null, coverImageId: group.cover_image_id||null, createdAt: Date.now(), updatedAt: Date.now() }
             });
             X()
@@ -2525,6 +2606,11 @@ dialog.nl-question button:active{transform:translateY(1px)}
             restored.source = restored.source || "迁移导入";
             restored.createdAt = restored.createdAt || Date.now();
             delete restored.originalKey;
+            if(restored.vibeEnabled&&skipGroups.has(restored.vibeGroup)){
+                restored.vibeEnabled=!!existing?.vibeEnabled;
+                restored.vibeGroup=existing?.vibeGroup||"";
+                restored.vibeStrengths=existing?.vibeStrengths||{};
+            }
             const original=originals.get(originalEntryId);
             if(original){
                 restored=await nlSavePicture(restored,existing,nlRestoreFile(original),true);
@@ -2542,13 +2628,13 @@ dialog.nl-question button:active{transform:translateY(1px)}
             if (Array.isArray(settings.categories)) m(Array.from(new Set(f().concat(settings.categories))));
             if (settings.paramGroups && "object" == typeof settings.paramGroups) ns.paramGroups = Object.assign({}, ns.paramGroups || {}, settings.paramGroups);
             ["randomArtistEnabled", "randomArtistPoolId", "randomArtistPools", "randomVibeEnabled", "randomVibePoolId", "randomVibePools", "floatingBallImage"].forEach(function(key) { if (void 0 !== settings[key]) ns[key] = settings[key] });
-            Array.isArray(ns.randomArtistPools) && ns.randomArtistPools.forEach(function(pool){ pool.items = (pool.items || []).map(function(id){ return importedEntryIdMap[id] || id }) });
+            Array.isArray(settings.randomArtistPools) && ns.randomArtistPools.forEach(function(pool){ pool.items = (pool.items || []).map(function(id){ return importedEntryIdMap[id] || id }) });
             _saveNaiSettings()
         }
         await _repairMissingVibeThumbnails();
         if(trail.length)await nlScenes.trail.restore(trail,importedEntryIdMap);
-        E("导入完成：" + sourceEntries.length + " 个画师串、" + vibeCount + " 个 Vibe、" + groupCount + " 个 Vibe 组"+extraInfo, "success", 5000);
-        return { entries: sourceEntries.length, vibes: vibeCount, groups: groupCount }
+        E("导入完成：" + sourceEntries.length + " 个画师串、" + vibeCount + " 个 Vibe、" + groupCount + " 个 Vibe 组"+extraInfo+warning, warning?"warning":"success", 5000);
+        return { entries: sourceEntries.length, vibes: vibeCount, groups: groupCount, warning }
     }
     async function z(e) {
         const t = await q();
@@ -2962,7 +3048,10 @@ dialog.nl-question button:active{transform:translateY(1px)}
         Array.isArray(ns[key]) || (ns[key] = []);
         if (!ns[key].length) {
             var oldItems = "artist" === kind ? ns.randomArtistIds : ns.randomVibeGroups;
-            Array.isArray(oldItems) && oldItems.length && ns[key].push({ id: S(), name: "artist" === kind ? "部分画师串1" : "部分 Vibe 组1", items: oldItems.slice() })
+            if(Array.isArray(oldItems)&&oldItems.length){
+                ns[key].push({id:S(),name:"artist"===kind?"部分画师串1":"部分 Vibe 组1",items:oldItems.slice()});
+                delete ns["artist"===kind?"randomArtistIds":"randomVibeGroups"];
+            }
         }
         return ns[key]
     }
@@ -4461,11 +4550,18 @@ EX && EX.remove();
         return e ? (e.vibeGroups || (e.vibeGroups = {}), e.vibeGroups) : null
     }
     async function ae(e, t) {
+        const ns=_getNaiSettings();
+        if(ns){
+            for(const pool of nlRandomPools("vibe"))pool.items=[...new Set((pool.items||[]).map(id=>id===e?t:id).filter(Boolean))];
+            if(ns.randomVibeLastGroup===e)ns.randomVibeLastGroup=t;
+            _saveNaiSettings();
+        }
         try {
             for (var n = await I.all(), r = 0; r < n.length; r++) {
                 var a = n[r];
                 if (a && a.vibeGroup === e) {
                     a.vibeGroup = t || "";
+                    if(!t){a.vibeEnabled=false;a.vibeStrengths={}}
                     try {
                         await I.put(a)
                     } catch (e) {}
@@ -4834,7 +4930,7 @@ EX && EX.remove();
                             var e = W(),
                                 t = re(),
                                 n = oe;
-                            delete t[n], e.vibeGroupId === n && (e.vibeGroupId = "默认组"), X(), ae(n, ""), oeSetCurrentGroup("默认组", !0), E("已删除组", "success"), le()
+                            delete t[n], e.vibeGroupId === n && (e.vibeGroupId = "默认组"), X(), await ae(n, ""), oeSetCurrentGroup("默认组", !0), E("已删除组", "success"), le()
                         }
                     } else E("默认组不可删除", "warning")
                 });
